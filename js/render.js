@@ -22,6 +22,8 @@ function maskTypeName(type, ver) {
 
 function sliderLabel(it) {
   if (it.slider === "Exposure") return `${it.slider}: ${sign(it.value, 2)}`;
+  if (it.slider === "Temp" && it.relative) return `Temp: ${sign(it.value)} K vs As Shot (${it.value > 0 ? "warmer" : "cooler"})`;
+  if (it.slider === "Tint" && it.relative) return `Tint: ${sign(it.value)} vs As Shot`;
   if (it.slider === "Temp") return `Temp: ${it.value} K`;
   return `${it.slider}: ${sign(it.value)}`;
 }

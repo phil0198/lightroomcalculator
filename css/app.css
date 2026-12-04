@@ -131,6 +131,9 @@ a.btn:hover { border-color: var(--text-3); }
 .manual textarea { width: 100%; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; color: var(--text); font: 13px/1.4 ui-monospace, monospace; resize: vertical; }
 .manual .hint { margin: 10px 0 0; }
 
+.second-opinion { margin-top: 12px; padding: 12px 14px; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-2); font-size: 14px; }
+.second-opinion p { margin: 0 0 8px; }
+
 /* Mobile: image pinned at the top while recommendations scroll underneath. */
 @media (max-width: 820px) {
   .layout { grid-template-columns: 1fr; padding: 10px; gap: 12px; }

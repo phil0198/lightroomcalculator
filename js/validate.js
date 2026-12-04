@@ -28,11 +28,14 @@ function sliders(list, ranges) {
   const out = new Map();
   for (const item of asSliderList(list)) {
     const key = Object.keys(ranges).find((k) => k.toLowerCase() === String(item?.slider || "").toLowerCase().replace(/^temperature$/, "temp"));
-    const r = ranges[key];
+    let r = ranges[key];
     if (!r) continue;
+    // White balance can be given relative to "As Shot" (built-in engine): Temp ±K, Tint ±.
+    const relative = !!item.relative && (key === "Temp" || key === "Tint");
+    if (relative) r = key === "Temp" ? { min: -3000, max: 3000, step: 50, def: 0 } : { min: -50, max: 50, step: 1, def: 0 };
     const value = clamp(item.value, r);
     if (r.def !== null && r.def !== undefined && value === r.def) continue;
-    out.set(key, { slider: key, value, why: s(item.why) });
+    out.set(key, { slider: key, value, why: s(item.why), ...(relative ? { relative: true } : {}) });
   }
   // Keep Lightroom's panel order.
   return Object.keys(ranges).filter((k) => out.has(k)).map((k) => out.get(k));

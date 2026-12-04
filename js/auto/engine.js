@@ -1,0 +1,479 @@
+// Built-in "auto editor": turns measured features into Lightroom settings with reasons.
+// Output has the same shape as Claude's structured output, so it goes through validate.js / render.js / xmp.js.
+//
+// Tuned for Sony a7 III embedded previews (Creative Style "Standard" baked in) and for natural,
+// true-to-scene alpine landscapes and wildlife. Every rule writes its own "why".
+
+const r5 = (v) => Math.round(v / 5) * 5;
+const r50 = (v) => Math.round(v / 50) * 50;
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+
+const INTENT_RULES = [
+  { key: "warmer", re: /\b(warm|warmer|golden|sunset|sunrise|cozy|glow)\b/i },
+  { key: "cooler", re: /\b(cool|cooler|cold|icy|blue hour|crisp|wintry)\b/i },
+  { key: "moodier", re: /\b(mood|moody|moodier|dark|darker|dramatic|drama|stormy)\b/i },
+  { key: "brighter", re: /\b(bright|brighter|airy|light|lighter|lift)\b/i },
+  { key: "contrast", re: /\b(contrast|punch|punchy|bold)\b/i },
+  { key: "pop", re: /\b(pop|stand out|separate|subject|elk|deer|moose|bighorn|sheep|goat|pika|marmot|bird|eagle|hawk|owl|ptarmigan|fox|bear|coyote|wolf|animal|wildlife)\b/i },
+  { key: "sky", re: /\bsky|skies|clouds?\b/i },
+  { key: "softer", re: /\b(soft|softer|subtle|muted|matte|gentle|dreamy)\b/i },
+  { key: "vibrant", re: /\b(vibrant|colorful|colourful|saturated|rich colou?rs?|more colou?r)\b/i },
+  { key: "snow", re: /\b(snow|white|whites)\b/i },
+  { key: "detail", re: /\b(detail|sharp|sharper|texture|crisp)\b/i },
+  { key: "clear", re: /\b(haze|hazy|clear|clarity)\b/i },
+];
+
+export function parseIntent(text = "") {
+  const t = text.toLowerCase();
+  const hits = new Set(INTENT_RULES.filter((r) => r.re.test(t)).map((r) => r.key));
+  if (/\bmoodier sky|darker sky|dramatic sky|moody sky\b/.test(t)) hits.add("skyMoody");
+  return hits;
+}
+
+class Builder {
+  constructor() { this.s = { light: new Map(), color: new Map(), presence: new Map() }; }
+  add(section, slider, delta, why) {
+    if (!delta) return;
+    const m = this.s[section];
+    const cur = m.get(slider) || { value: 0, whys: [] };
+    cur.value += delta;
+    if (why) cur.whys.push(why);
+    m.set(slider, cur);
+  }
+  list(section, extra = {}) {
+    return [...this.s[section].entries()].map(([slider, v]) => ({ slider, value: v.value, why: v.whys.join(" "), ...(extra[slider] || {}) }));
+  }
+}
+
+/**
+ * @param {object} f features from measure()
+ * @param {object} st histogram stats from computeHistogram()
+ * @param {object} exif safe EXIF
+ * @param {string} style Natural | Moody | Bright & Airy | Film | Editorial
+ * @param {string} intentText free text
+ */
+export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
+  const intent = parseIntent(intentText);
+  const B = new Builder();
+  const iso = exif.iso || 100;
+  const focal35 = exif.focalLength35 || exif.focalLength || 50;
+  const isTele = focal35 >= 135;
+  const isWide = focal35 <= 35;
+  const isLog = ["log", "hlg", "cine"].includes(exif.gammaKind);
+  const P = st.percentiles;
+  const band = Object.fromEntries(f.bands.map((b) => [b.name, b]));
+  const skyPresent = f.sky.fracOfTop > 0.35 && f.sky.frac > 0.12;
+  const overcastSky = skyPresent && f.sky.sat < 0.15;
+  const snowy = f.snow.frac > 0.15;
+  const golden = f.neutral.blueMinusRed < -0.03 && f.warmth.highlights > 0.12;
+  const greenish = (band.Green?.share || 0) + (band.Yellow?.share || 0) > 0.15;
+  const darkForeground = f.rows.bot < 0.3 && f.rows.bot < 0.65 * Math.max(f.rows.mid, 0.01);
+  const wildlife = isTele || intent.has("pop");
+  const issues = [], good = [];
+
+  // ---------- Profile ----------
+  const profile = { name: "Adobe Color", alternative: "", why: "" };
+  if (isLog) {
+    profile.why = `The RAW isn't affected by ${exif.pictureProfile}, so start from a normal-contrast profile instead of fighting the flat preview.`;
+    profile.alternative = "Camera Standard";
+  } else if (style === "Film") {
+    profile.name = "Adobe Neutral"; profile.alternative = "Camera Neutral";
+    profile.why = "A flatter base leaves room for the film-style curve and color grading without clipping color.";
+  } else if (style === "Editorial") {
+    profile.name = skyPresent && greenish ? "Adobe Landscape" : "Camera Standard";
+    profile.alternative = "Camera Vivid";
+    profile.why = "Starts with more color and contrast for a punchy, polished look.";
+  } else if (style === "Bright & Airy") {
+    profile.alternative = "Adobe Portrait";
+    profile.why = "Adobe Color keeps whites clean; Adobe Portrait is a softer alternative for pastel tones.";
+  } else {
+    profile.alternative = exif.creativeStyle && exif.creativeStyle !== "Standard" ? `Camera ${exif.creativeStyle}` : skyPresent && greenish ? "Adobe Landscape" : "Camera Standard";
+    profile.why = `Neutral, true-to-scene starting point. ${profile.alternative === "Camera Standard" ? "Camera Standard matches the in-camera look you saw on the back of the a7 III." : `${profile.alternative} adds a little more punch to sky and foliage.`}`;
+  }
+
+  // ---------- Exposure (judged on the foreground when there's a big sky) ----------
+  const targets = { Natural: 0.46, Moody: 0.37, "Bright & Airy": 0.56, Film: 0.46, Editorial: 0.47 };
+  let target = targets[style] ?? 0.46;
+  if (snowy) target += 0.08;
+  if (intent.has("brighter")) target += 0.05;
+  if (intent.has("moodier")) target -= 0.06;
+  const subjectY = skyPresent ? (f.rows.mid + f.rows.bot) / 2 : P.p50 / 255;
+  let ev = Math.log2(lin(target) / Math.max(1e-4, lin(subjectY))) * 0.6;
+  // Don't push highlights past what the RAW can recover.
+  const headroom = Math.log2(lin(0.98) / Math.max(1e-4, lin(P.p99 / 255))) + 0.5;
+  if (ev > 0) ev = Math.min(ev, Math.max(0, headroom));
+  // Darkening is gentler: the RAW is usually exposed to protect highlights, and the style/masks add mood.
+  ev = ev < 0 ? Math.max(ev * 0.6, -0.6) : Math.min(ev, 1.5);
+  if (isLog) ev *= 0.5;
+  ev = Math.round(ev * 20) / 20;
+  if (Math.abs(ev) >= 0.1) {
+    B.add("light", "Exposure", ev, ev > 0
+      ? `The ${skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, under the ~${Math.round(target * 100)}% a ${snowy ? "snow scene" : style.toLowerCase() + " edit"} wants.`
+      : `The ${skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, brighter than a ${style.toLowerCase()} edit wants.`);
+    issues.push(ev > 0 ? "the main tones are a little dark" : "the image runs a little bright");
+  } else good.push("exposure is well placed");
+
+  // ---------- Highlights / Whites ----------
+  const clip = st.anyChannelClipPct;
+  let hl = 0;
+  if (clip > 0.2 || P.p99 > 245) {
+    hl = -Math.min(70, 20 + clip * 12 + Math.max(0, P.p99 - 240) * 2);
+    issues.push(`${clip.toFixed(1)}% of pixels are clipping`);
+  }
+  if (skyPresent && f.sky.y > 0.75) hl = Math.min(hl, -25);
+  if (snowy) hl = Math.min(hl, -30);
+  if (ev > 0.15) hl -= ev * 25;
+  if (style === "Moody") hl -= 10;
+  hl = r5(hl);
+  if (hl) B.add("light", "Highlights", hl, clip > 0.2 ? `Recovers the ${clip}% clipped pixels; the RAW has more highlight data than the preview shows.`
+    : snowy ? "Brings back texture in the snow." : skyPresent && f.sky.y > 0.7 ? "Holds detail and color in the bright sky and clouds." : "Keeps the brightest areas (clouds, highlights) from brightening too much with the exposure lift.");
+  if (clip < 0.05) good.push("highlights are clean with nothing clipped");
+
+  let wh = 0;
+  if (clip > 0.5) wh = -Math.min(30, 10 + clip * 8);
+  else if (P.p99 < 228 && clip < 0.05 && !isLog) wh = Math.max(0, Math.min(25, (235 - P.p99) * 0.5) - Math.max(0, ev) * 40);
+  if (snowy && clip < 0.3) wh += 8;
+  if (style === "Bright & Airy") wh += 8;
+  if (intent.has("snow")) wh += 6;
+  wh = r5(wh);
+  if (wh) B.add("light", "Whites", wh, wh > 0
+    ? (snowy ? "Snow should read as clean white, not gray." : `The brightest tones stop at ${P.p99}/255; this sets a true white point.`)
+    : "Pulls the white point back under clipping.");
+
+  // ---------- Shadows / Blacks ----------
+  const shZone = st.tonalZonesPct.shadows;
+  let sh = 0;
+  if (shZone > 20 && P.p5 < 35) sh = Math.min(50, (shZone - 15) * 1.1 + 8);
+  if (darkForeground) sh *= 0.6; // the foreground gradient mask does part of the work
+  if (style === "Moody") sh *= 0.4;
+  if (style === "Bright & Airy") sh += 15;
+  if (intent.has("brighter")) sh += 8;
+  if (isLog) sh *= 0.5;
+  sh = r5(sh);
+  if (sh) B.add("light", "Shadows", sh, `${Math.round(shZone)}% of the image is in the shadows; lifting them opens up detail. The a7 III's sensor handles this cleanly${iso > 1600 ? ", though watch noise at this ISO" : ""}.`);
+
+  let bl = 0;
+  if (P.p1 > 12 && !isLog) bl = -Math.min(18, (P.p1 - 6) * 0.8);
+  if (st.shadowClipPct > 0.5) bl = Math.min(15, st.shadowClipPct * 5);
+  if (style === "Moody" || intent.has("moodier")) bl -= 8;
+  if (style === "Editorial") bl -= 5;
+  bl = r5(Math.max(bl, -25));
+  if (bl) B.add("light", "Blacks", bl, bl < 0 ? `Nothing in the photo reaches true black (darkest 1% at ${P.p1}/255); setting a black point adds depth.` : `${st.shadowClipPct}% of pixels are crushed to black; this brings a little detail back.`);
+
+  // ---------- Contrast ----------
+  let ct = 0;
+  if (!isLog) {
+    // Natural style also adds a gentle S-curve below 48, so keep the slider modest there.
+    if (st.stdDev < 45) ct = style === "Natural" ? 10 : 15; else if (st.stdDev < 55) ct = 10; else if (st.stdDev > 72) ct = -10;
+  } else ct = 10;
+  const styleContrast = { Moody: 5, "Bright & Airy": -10, Film: -5, Editorial: 10, Natural: 0 };
+  ct += styleContrast[style] || 0;
+  if (intent.has("contrast")) ct += 12;
+  if (intent.has("softer")) ct -= 8;
+  ct = r5(ct);
+  if (ct) B.add("light", "Contrast", ct, st.stdDev < 55 && ct > 0 ? `Tonal spread is narrow (σ ${st.stdDev}); Lightroom's default rendering is also flatter than the in-camera preview.`
+    : st.stdDev > 72 && ct < 0 ? `Tones are already very contrasty (σ ${st.stdDev}).` : `${style} look.`);
+  if (st.stdDev < 45 && !isLog) issues.push("contrast is flat");
+
+  // ---------- White balance (relative to As Shot) ----------
+  let tempShift = 0, tintShift = 0, wbWhy = "";
+  const neutralBR = snowy && f.snow.frac > f.neutral.frac * 0.5 ? (f.snow.blueMinusRed * 0.6 + f.neutral.blueMinusRed * 0.4) : f.neutral.blueMinusRed;
+  if (f.neutral.frac > 0.01) {
+    if (golden) {
+      if (neutralBR < -0.12) { tempShift = r50((neutralBR + 0.08) * 4000); wbWhy = "Golden light is real, but the neutrals have gone orange; this cools it just enough to keep the glow believable."; }
+      else good.push("the warm light is natural");
+    } else if (neutralBR > 0.035) {
+      tempShift = r50((neutralBR - 0.015) * 5000);
+      wbWhy = `${snowy ? "Snow and" : "Neutral areas like"} clouds lean blue (b−r ${neutralBR.toFixed(3)}); warming slightly makes whites clean without going yellow.`;
+      issues.push("a slight cool cast in the whites");
+    } else if (neutralBR < -0.04) {
+      tempShift = r50((neutralBR + 0.02) * 5000);
+      wbWhy = `Neutral areas lean warm/yellow (b−r ${neutralBR.toFixed(3)}); this cools them back toward white.`;
+      issues.push("a warm cast in the neutrals");
+    }
+    const gm = f.neutral.greenMinusMagenta;
+    if (Math.abs(gm) > 0.015) {
+      tintShift = r5(clamp(gm * 400, -20, 20));
+      if (Math.abs(tintShift) >= 3) wbWhy += ` Tint ${tintShift > 0 ? "toward magenta to remove a green" : "toward green to remove a magenta"} cast.`;
+      else tintShift = 0;
+    }
+  }
+  if (intent.has("warmer")) { tempShift += 250; wbWhy += " Warmer, as you asked."; }
+  if (intent.has("cooler")) { tempShift -= 250; wbWhy += " Cooler, as you asked."; }
+  const styleTemp = { Moody: -150, "Bright & Airy": 100, Film: 100, Editorial: 0, Natural: 0 };
+  if (styleTemp[style]) { tempShift += styleTemp[style]; wbWhy += ` ${style} leans ${styleTemp[style] > 0 ? "warm" : "cool"}.`; }
+  if (Math.abs(tempShift) < 150) tempShift = 0;
+  const relExtra = {};
+  if (tempShift) { B.add("color", "Temp", tempShift, wbWhy.trim()); relExtra.Temp = { relative: true }; }
+  if (tintShift) { B.add("color", "Tint", tintShift, tempShift ? "" : wbWhy.trim()); relExtra.Tint = { relative: true }; }
+
+  // ---------- Vibrance / Saturation ----------
+  let vib = 0, sat = 0;
+  if (isLog) vib = 10;
+  else if (f.meanSat < 0.2) vib = 20; else if (f.meanSat < 0.3) vib = 12; else if (f.meanSat < 0.45) vib = 8; else if (f.meanSat > 0.55) sat = -5;
+  const styleVS = { Moody: [-5, -10], "Bright & Airy": [5, -5], Film: [5, -10], Editorial: [12, 0], Natural: [0, 0] };
+  vib += styleVS[style][0]; sat += styleVS[style][1];
+  if (intent.has("vibrant")) vib += 12;
+  if (intent.has("softer")) vib -= 6;
+  vib = r5(vib); sat = r5(sat);
+  if (vib) B.add("color", "Vibrance", vib, vib > 0 ? `Average saturation is ${Math.round(f.meanSat * 100)}%; Vibrance boosts the muted colors first and protects ones that are already strong.` : `${style} look: slightly quieter color.`);
+  if (sat) B.add("color", "Saturation", sat, f.meanSat > 0.55 && style === "Natural" ? `Colors are already strong (${Math.round(f.meanSat * 100)}% average saturation); a touch less keeps them believable.` : `${style} look.`);
+
+  // ---------- Presence ----------
+  let tex = wildlife ? 10 : f.localContrast < 0.012 ? 8 : 5;
+  if (style === "Bright & Airy") tex -= 8;
+  if (style === "Film") tex -= 5;
+  if (intent.has("detail")) tex += 8;
+  if (intent.has("softer")) tex -= 5;
+  tex = r5(tex);
+  if (tex) B.add("presence", "Texture", tex, tex > 0 ? (wildlife ? "Brings out fur and feather detail without the halos Clarity can cause." : "Adds fine rock, bark and foliage detail.") : "Softer, smoother look.");
+
+  let cl = 0;
+  if (!wildlife) cl = f.localContrast < 0.01 ? 8 : f.localContrast < 0.014 ? 5 : 0;
+  const styleCl = { Moody: 10, "Bright & Airy": -8, Film: -5, Editorial: 8, Natural: 0 };
+  cl += styleCl[style] || 0;
+  if (intent.has("contrast")) cl += 4;
+  if (intent.has("softer")) cl -= 5;
+  cl = r5(clamp(cl, -20, style === "Natural" ? 10 : 20));
+  if (cl) B.add("presence", "Clarity", cl, cl > 0 ? "A little midtone punch for the terrain, kept low to avoid an HDR look." : "Softens midtone contrast for a gentler feel.");
+
+  let dh = 0;
+  if (f.hazeBlocks > 20 && f.haze > 0.32) { dh = Math.min(25, (f.haze - 0.28) * 120); issues.push("some atmospheric haze"); }
+  if (skyPresent && !overcastSky && f.sky.sat < 0.3) dh += 5;
+  if (style === "Moody") dh += 5;
+  if (style === "Bright & Airy") dh -= 5;
+  if (intent.has("clear")) dh += 8;
+  dh = r5(dh);
+  if (dh) B.add("presence", "Dehaze", dh, dh > 0 ? (f.haze > 0.32 ? `Haze measured in the scene (dark-channel ${f.haze.toFixed(2)}); restores depth to distant ridges.` : "A light touch to deepen a pale sky.") : "Adds a soft, airy haze.");
+
+  // ---------- Tone curve ----------
+  let toneCurve = { needed: false, mode: "parametric", parametric: [], points: [], description: "", why: "" };
+  const curves = {
+    Natural: st.stdDev < 48 && !isLog ? { p: { Lights: 6, Darks: -6 }, d: "A gentle S-curve.", w: "Adds midtone contrast more smoothly than the Contrast slider." } : null,
+    Moody: { p: { Highlights: -10, Lights: -5, Darks: -10, Shadows: 5 }, d: "Pulls the top end down and deepens the darks, with a slightly lifted toe.", w: "Low-key, moody tonality without crushing the shadows." },
+    "Bright & Airy": { p: { Highlights: 5, Lights: 10, Darks: 10, Shadows: 5 }, d: "Raises lights and darks for an open, luminous feel.", w: "Bright & Airy tonality." },
+    Editorial: { p: { Highlights: 5, Lights: 10, Darks: -10 }, d: "A confident S-curve.", w: "Crisp editorial contrast." },
+  };
+  if (style === "Film") {
+    toneCurve = { needed: true, mode: "point", parametric: [], points: [{ input: 0, output: 22 }, { input: 64, output: 60 }, { input: 128, output: 130 }, { input: 192, output: 198 }, { input: 255, output: 242 }],
+      description: "Lifted, matte blacks and a soft highlight roll-off with a mild S in between.", why: "Classic film-print tonality." };
+  } else if (curves[style]) {
+    const c = curves[style];
+    toneCurve = { needed: true, mode: "parametric", parametric: Object.entries(c.p).map(([region, value]) => ({ region, value })), points: [], description: c.d, why: c.w };
+  }
+
+  // ---------- Color Mixer (HSL) ----------
+  const mix = new Map();
+  const mx = (color, k, v, why) => {
+    if (!v) return;
+    const cur = mix.get(color) || { color, hue: 0, saturation: 0, luminance: 0, whys: [] };
+    cur[k] += v;
+    if (why && !cur.whys.includes(why)) cur.whys.push(why);
+    mix.set(color, cur);
+  };
+  const S = style;
+  // Blue: sky
+  if (band.Blue && band.Blue.share > 0.02) {
+    if (skyPresent && !overcastSky) {
+      if (f.sky.hue < 205) mx("Blue", "hue", 6, "The sky leans cyan; this nudges it toward a true alpine blue.");
+      else if (f.sky.hue > 232) mx("Blue", "hue", -5, "The sky leans purple; this brings it back to blue.");
+      if (f.sky.sat > 0.6) mx("Blue", "saturation", -r5((f.sky.sat - 0.5) * 60), `The sky is very saturated (${Math.round(f.sky.sat * 100)}%); easing it keeps it believable.`);
+      else if (f.sky.sat < 0.3 && !snowy) mx("Blue", "saturation", 8, "A pale sky gets a little more color.");
+      if (f.sky.y > 0.7) mx("Blue", "luminance", -r5((f.sky.y - 0.6) * 60), "Darkening the blue deepens a bright sky and makes clouds stand out.");
+      else if (f.sky.y < 0.45 && f.sky.sat > 0.6) mx("Blue", "luminance", 5, "The sky is already deep; a touch lighter avoids a navy, polarized look.");
+    } else if (snowy && band.Blue.lowSatFrac > 0.5) {
+      mx("Blue", "saturation", -12, "Blue here is mostly in snow shadows; desaturating it keeps snow neutral.");
+    }
+    if (S === "Moody") mx("Blue", "luminance", -12, "Moody: darker, heavier sky.");
+    if (S === "Bright & Airy") { mx("Blue", "luminance", 10, "Airy: lighter, softer blues."); mx("Blue", "saturation", -10, "Airy: pastel blues."); }
+    if (S === "Film") { mx("Blue", "hue", -6, "Film: blues shift slightly teal."); mx("Blue", "saturation", -10, "Film: restrained blues."); }
+    if (S === "Editorial") mx("Blue", "luminance", -8, "Editorial: richer sky.");
+    if (intent.has("skyMoody")) mx("Blue", "luminance", -10, "Moodier sky, as you asked.");
+  }
+  // Aqua: horizon gradient / water
+  if (band.Aqua && band.Aqua.share > 0.02) {
+    mx("Aqua", "saturation", S === "Film" ? 5 : -8, S === "Film" ? "Film: keeps a teal note." : "Curbs the teal tint cameras give the sky near the horizon and in water.");
+  }
+  // Green: conifers, meadows
+  if (band.Green && band.Green.share > 0.02) {
+    const g = band.Green;
+    const gs = { Natural: [8, g.sat > 0.4 ? -8 : 0, g.light > 0.45 ? -5 : 0], Moody: [15, -20, -15], "Bright & Airy": [10, -15, 10], Film: [-10, -15, -5], Editorial: [5, -5, -5] }[S];
+    mx("Green", "hue", gs[0], S === "Natural" ? "Shifts greens slightly toward aqua; alpine conifers look more natural and less yellow-neon." : `${S} greens.`);
+    mx("Green", "saturation", gs[1], g.sat > 0.4 ? `Greens are strong (${Math.round(g.sat * 100)}%); toning them down avoids a neon look.` : `${S} greens.`);
+    mx("Green", "luminance", gs[2], gs[2] < 0 ? "Slightly darker greens add depth to forests." : "Lighter, fresher foliage.");
+  }
+  // Yellow: grass, aspens, lichen
+  if (band.Yellow && band.Yellow.share > 0.02) {
+    const y = band.Yellow;
+    if (S === "Natural") {
+      if (y.sat > 0.5) mx("Yellow", "saturation", -8, `Yellows are punchy (${Math.round(y.sat * 100)}%); a little less keeps grass and lichen natural.`);
+      if (y.light < 0.3) mx("Yellow", "luminance", 5, "Lifts dark olive tones in grass and scrub.");
+    } else {
+      const ys = { Moody: [0, -15, -10], "Bright & Airy": [0, -10, 10], Film: [-8, -10, 0], Editorial: [0, 5, 5] }[S];
+      mx("Yellow", "hue", ys[0], `${S} yellows.`); mx("Yellow", "saturation", ys[1], `${S} yellows.`); mx("Yellow", "luminance", ys[2], `${S} yellows.`);
+    }
+    if (intent.has("warmer")) mx("Yellow", "saturation", 5, "Warmer, as you asked.");
+  }
+  // Orange: fur, rock, warm light
+  if (band.Orange && band.Orange.share > 0.02) {
+    const o = band.Orange;
+    if (wildlife) {
+      mx("Orange", "luminance", 6, "Brightens warm fur tones so the animal separates from the background.");
+      if (o.sat < 0.4) mx("Orange", "saturation", 5, "Adds a little richness to muted fur.");
+    } else if (o.share > 0.1 && o.sat > 0.55 && S === "Natural") {
+      mx("Orange", "saturation", -5, "Warm rock and earth tones are already strong.");
+    }
+    const os = { Moody: [0, -5, -5], "Bright & Airy": [0, -5, 10], Film: [-5, 5, 0], Editorial: [0, 5, 5], Natural: [0, 0, 0] }[S];
+    mx("Orange", "hue", os[0], `${S} warm tones.`); mx("Orange", "saturation", os[1], `${S} warm tones.`); mx("Orange", "luminance", os[2], `${S} warm tones.`);
+  }
+  // Red: rock, sunset
+  if (band.Red && band.Red.share > 0.03) {
+    if (band.Red.sat > 0.5 && S === "Natural") mx("Red", "saturation", -6, "Reds are intense; easing them keeps rock and sunset color believable.");
+    if (S === "Moody") { mx("Red", "saturation", -10, "Moody: deeper, quieter reds."); mx("Red", "luminance", -8, "Moody: deeper, quieter reds."); }
+  }
+  // Purple / Magenta: rarely natural outdoors (snow shadows, fringing)
+  for (const name of ["Purple", "Magenta"]) {
+    const b = band[name];
+    if (b && b.share > 0.005) {
+      const why = snowy
+        ? `${name} shows up in snow shadows (${(b.share * 100).toFixed(1)}% of the image); pulling it out keeps the snow neutral.`
+        : b.lowSatFrac > 0.4
+          ? `Faint ${name.toLowerCase()} tints in shadows or color fringing (${(b.share * 100).toFixed(1)}% of the image); muting them keeps shadows neutral.`
+          : `A little stray ${name.toLowerCase()} (${(b.share * 100).toFixed(1)}%); muting it keeps colors natural.`;
+      mx(name, "saturation", snowy ? -15 : -10, why);
+    }
+  }
+  for (const m of mix.values()) { m.hue = clamp(m.hue, -20, 20); m.saturation = clamp(m.saturation, -30, 25); m.luminance = clamp(m.luminance, -25, 20); }
+  const colorMixer = [...mix.values()].map((m) => ({ color: m.color, hue: r5(m.hue) || 0, saturation: r5(m.saturation) || 0, luminance: r5(m.luminance) || 0, why: m.whys.join(" ") }));
+  // Round-to-5 can zero out small hue nudges; keep the raw value if it was ≥3.
+  for (const m of colorMixer) {
+    const src = mix.get(m.color);
+    for (const k of ["hue", "saturation", "luminance"]) if (!m[k] && Math.abs(src[k]) >= 3) m[k] = Math.round(src[k]);
+  }
+
+  // ---------- Color grading ----------
+  const grades = {
+    Natural: golden ? { w: { Highlights: [42, 8, 0], Shadows: [215, 5, 0] }, bl: 50, ba: 10, why: "Reinforces the golden light: warm highlights with a hint of cool in the shadows for separation." } : null,
+    Moody: { w: { Shadows: [215, 14, -5], Midtones: [205, 4, 0], Highlights: [38, 8, 0] }, bl: 60, ba: -15, why: "Cool, deep shadows against slightly warm highlights: the classic moody split." },
+    "Bright & Airy": { w: { Shadows: [205, 6, 5], Midtones: [30, 3, 0], Highlights: [45, 6, 0] }, bl: 70, ba: 20, why: "Soft warm highlights and gently cool, lifted shadows." },
+    Film: { w: { Shadows: [195, 12, 5], Midtones: [35, 5, 0], Highlights: [48, 12, 0] }, bl: 75, ba: 5, why: "Teal-leaning shadows and creamy warm highlights, like color negative film." },
+    Editorial: { w: { Shadows: [220, 8, 0], Highlights: [40, 7, 0] }, bl: 50, ba: 0, why: "A clean complementary split that adds polish without a visible tint." },
+  };
+  let g = grades[style];
+  if (!g && (intent.has("warmer") || intent.has("cooler"))) g = { w: {}, bl: 50, ba: 0, why: "" };
+  let colorGrading = { needed: false, wheels: [], blending: 50, balance: 0, why: "" };
+  if (g) {
+    const w = JSON.parse(JSON.stringify(g.w));
+    if ((golden || f.warmth.highlights > 0.2) && w.Highlights) w.Highlights[1] = Math.round(w.Highlights[1] * 0.6);
+    if ((band.Blue?.share || 0) > 0.5 && w.Shadows) w.Shadows[1] = Math.round(w.Shadows[1] * 0.7);
+    if (intent.has("warmer")) w.Highlights = [40, (w.Highlights?.[1] || 0) + 6, w.Highlights?.[2] || 0];
+    if (intent.has("cooler")) w.Shadows = [220, (w.Shadows?.[1] || 0) + 6, w.Shadows?.[2] || 0];
+    const wheels = Object.entries(w).map(([range, [hue, saturation, luminance]]) => ({ range, hue, saturation, luminance })).filter((x) => x.saturation || x.luminance);
+    if (wheels.length) {
+      let why = g.why;
+      if (intent.has("warmer")) why += " Warmer highlights, as you asked.";
+      if (intent.has("cooler")) why += " Cooler shadows, as you asked.";
+      colorGrading = { needed: true, wheels, blending: g.bl, balance: g.ba, why: why.trim() };
+    }
+  }
+
+  // ---------- Masks ----------
+  const masks = [];
+  if (skyPresent && (f.sky.y > 0.72 || f.sky.clip > 0.01 || overcastSky || intent.has("sky") || style === "Moody")) {
+    const adj = [];
+    let e = f.sky.y > 0.72 ? -(0.2 + (f.sky.y - 0.72) * 1.5) : -0.15;
+    if (style === "Moody" || intent.has("skyMoody")) e -= 0.15;
+    if (ev < 0) e -= ev * 0.5; // global exposure already darkened the sky
+    if (style === "Bright & Airy") e += 0.1;
+    adj.push({ slider: "Exposure", value: Math.round(clamp(e, -0.8, 0) * 20) / 20 });
+    adj.push({ slider: "Highlights", value: f.sky.y > 0.72 ? -20 : -10 });
+    adj.push({ slider: "Dehaze", value: overcastSky ? 12 : style === "Bright & Airy" ? 0 : 6 });
+    if (overcastSky) adj.push({ slider: "Contrast", value: 10 });
+    else if (f.sky.sat < 0.3 && style !== "Bright & Airy") adj.push({ slider: "Saturation", value: 8 });
+    masks.push({ name: "Sky", type: "Sky", invert: false, instructions: "Check the edge along the ridgeline and subtract any snow or rock it grabbed.",
+      adjustments: adj, why: overcastSky ? "A bright, overcast sky pulls the eye; bringing it down adds weight and cloud texture." : `The sky is the brightest area (${Math.round(f.sky.y * 100)}%); darkening it slightly balances the frame and shows cloud detail.` });
+  }
+  if (darkForeground) {
+    const lift = clamp((0.32 - f.rows.bot) * 1.5, 0.15, 0.45);
+    masks.push({ name: "Foreground", type: "Linear Gradient", invert: false, instructions: "Drag from the bottom edge up to roughly a third of the frame (stop below the subject or ridgeline).",
+      adjustments: [{ slider: "Exposure", value: Math.round(lift * 20) / 20 }, { slider: "Shadows", value: 20 }, { slider: "Texture", value: 5 }],
+      why: `The bottom third is much darker (${Math.round(f.rows.bot * 100)}% vs ${Math.round(f.rows.mid * 100)}% in the middle); lifting it locally keeps the sky untouched.` });
+    issues.push("the foreground falls into shadow");
+  }
+  if (wildlife) {
+    const strong = intent.has("pop");
+    masks.push({ name: "Subject", type: "Subject", invert: false, instructions: isTele ? "Lightroom should pick out the animal; add with Brush if it misses antlers or horns." : "Check that it picked the right subject.",
+      adjustments: [{ slider: "Exposure", value: strong ? 0.2 : 0.1 }, { slider: "Texture", value: strong ? 15 : 10 }, { slider: "Clarity", value: 5 }, ...(strong ? [{ slider: "Saturation", value: 5 }] : [])],
+      why: `${isTele ? `Shot at ${focal35}mm, likely wildlife: ` : ""}a little light and detail on the subject draws the eye${strong ? ", as you asked" : ""}.` });
+    masks.push({ name: "Background", type: "Background", invert: false, instructions: "",
+      adjustments: [{ slider: "Exposure", value: strong ? -0.15 : -0.1 }, { slider: "Texture", value: -8 }, { slider: "Saturation", value: -5 }],
+      why: "Quieting the background slightly increases subject separation without an obvious vignette." });
+  }
+  if (snowy && skyPresent && f.snow.blueMinusRed > 0.06) {
+    masks.push({ name: "Snow", type: "Luminance Range", invert: false, instructions: "Select the brightest tones (the snow), then subtract the sky mask if it overlaps.",
+      adjustments: [{ slider: "Temp", value: 6 }, { slider: "Saturation", value: -12 }, { slider: "Whites", value: 5 }],
+      why: "The snow still reads blue; neutralizing it locally keeps the sky's color intact." });
+  }
+
+  // ---------- Detail ----------
+  const lifted = Math.max(0, sh) + (darkForeground ? 20 : 0);
+  const detail = { sharpening: { amount: 40, radius: 1.0, detail: 25, masking: 25 }, noiseReduction: { luminance: 0, detail: 50, contrast: 0, color: 25 }, useDenoise: false, denoiseAmount: 50, why: "" };
+  if (wildlife) detail.sharpening = { amount: 50, radius: 1.0, detail: 30, masking: 40 };
+  else if (isWide) detail.sharpening = { amount: 40, radius: 0.8, detail: 35, masking: 20 };
+  let why = `ISO ${iso} on the a7 III's full-frame sensor: `;
+  if (iso <= 400) why += "essentially clean, so no luminance noise reduction is needed.";
+  else if (iso <= 1600) { detail.noiseReduction.luminance = Math.round(iso / 160); detail.sharpening.masking = Math.max(detail.sharpening.masking, 35); why += "a little luminance noise reduction keeps skies smooth."; }
+  else if (iso <= 3200) { detail.noiseReduction.luminance = 18; detail.sharpening.masking = 50; why += "moderate noise reduction; higher Masking keeps sharpening off smooth areas."; }
+  else { detail.useDenoise = true; detail.denoiseAmount = iso >= 12800 ? 65 : iso > 6400 ? 55 : 45; detail.sharpening.masking = 50; why += "AI Denoise does a much better job than the manual sliders at this ISO."; }
+  if (!detail.useDenoise && lifted >= 35 && iso >= 1600) { detail.useDenoise = true; detail.denoiseAmount = 40; why += " Shadows are lifted a lot, so Denoise is worth it."; }
+  if (wildlife) why += " Sharpening Masking keeps the out-of-focus background smooth while fur gets the detail.";
+  if (isWide && !wildlife) why += " A smaller radius suits fine landscape detail.";
+  detail.why = why;
+
+  // ---------- Optics ----------
+  const optics = { enableLensProfile: !!exif.lensKnown, removeChromaticAberration: true, why: "" };
+  const fnum = exif.fNumber;
+  optics.why = exif.lensKnown
+    ? `Corrects ${exif.lens}'s distortion and vignetting${fnum && fnum <= 2.8 ? ` (strongest wide open at f/${fnum})` : ""}, and removes color fringing on high-contrast edges like ridgelines and branches.`
+    : "Removes color fringing on high-contrast edges. The lens wasn't identified, so choose its profile by hand if Lightroom has one.";
+
+  // ---------- Effects ----------
+  const effects = { vignette: { amount: 0, midpoint: 50, feather: 50, roundness: 0, highlights: 0 }, grain: { amount: 0, size: 25, roughness: 50 }, why: "" };
+  const vig = { Moody: -15, Film: -10, Editorial: -6, "Bright & Airy": 0, Natural: wildlife ? -8 : 0 }[style];
+  if (vig) { effects.vignette = { amount: vig, midpoint: 40, feather: 70, roundness: 0, highlights: 0 }; }
+  if (style === "Film") effects.grain = { amount: 18, size: 25, roughness: 50 };
+  if (vig || style === "Film") effects.why = style === "Film" ? "A soft vignette and fine grain complete the film look." : wildlife && style === "Natural" ? "A barely-there post-crop vignette nudges attention toward the animal." : `${style} look.`;
+
+  if (skyPresent && f.sky.sat > 0.45 && f.sky.y > 0.35) good.push("the sky has rich, deep color");
+  if (st.shadowClipPct < 0.1 && P.p1 < 20) good.push("shadows hold detail");
+  // ---------- Diagnosis ----------
+  const goodTxt = good.length ? `${cap(good.slice(0, 2).join(" and "))}.` : "Solid starting file with recoverable tones.";
+  const issueTxt = issues.length ? `What holds it back: ${issues.slice(0, 3).join(", ")}.` : "Nothing major holds it back; the edits below are refinements.";
+  const intentTxt = intent.size ? ` Your request was applied (${[...intent].filter((k) => k !== "skyMoody").join(", ")}).` : "";
+  const diagnosis = `${goodTxt} ${issueTxt}${isLog ? ` Shot in ${exif.pictureProfile}: the preview is flat by design, so tone moves are kept moderate.` : ""}${intentTxt}`;
+
+  const notes = [];
+  if (isWide && skyPresent) notes.push("Check the horizon with the Straighten tool (Crop & Rotate) and use Upright › Level if it's tilted.");
+  if (iso >= 3200 && detail.useDenoise) notes.push("Run Denoise before other detail work; it creates the cleanest base.");
+  notes.push("These are built-in estimates from the image's measurements; fine-tune by eye, especially masks.");
+
+  return {
+    diagnosis,
+    profile,
+    optics,
+    crop: { needed: false, aspectRatio: "Original (3:2)", angle: 0, instructions: "", why: "" },
+    light: B.list("light"),
+    color: B.list("color", relExtra),
+    presence: B.list("presence"),
+    toneCurve,
+    colorMixer,
+    colorGrading,
+    masks,
+    detail,
+    effects,
+    extraNotes: notes.join(" "),
+  };
+}
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);

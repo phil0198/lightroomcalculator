@@ -88,6 +88,10 @@
       </div>
       <p class="xmp-note" id="xmpNote"></p>
       <div id="recOutput" class="rec"></div>
+      <div class="second-opinion" id="secondOpinion" hidden>
+        <p>Want an opinion that actually understands what's in the photo (the animal, the composition, the crop)?</p>
+        <button id="askClaudeBtn">Ask Claude for a second opinion (free via Claude.ai)</button>
+      </div>
     </div>
   </section>
 </main>
@@ -97,8 +101,9 @@
     <h2>Settings</h2>
     <label>How to analyze
       <select id="modeSelect">
-        <option value="free">Free: copy &amp; paste with your Claude.ai account</option>
-        <option value="api">Automatic: Anthropic API key (paid per use)</option>
+        <option value="auto">Built-in engine: instant, free, works offline</option>
+        <option value="chat">Claude.ai: copy &amp; paste with your account (free)</option>
+        <option value="api">Claude API: one click with an API key (paid per use)</option>
       </select>
     </label>
     <div id="apiKeyRow">

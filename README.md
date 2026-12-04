@@ -10,9 +10,10 @@ It was built and tuned for the **Sony a7 III** (ILCE-7M3) shooting Colorado alpi
 
 1. Drop or pick a file. On a phone, "choose file" lets you pick from Files or the photo library.
 2. In your browser, the app pulls the camera's **embedded JPEG preview** out of the RAW (1616×1080 on the a7 III), reads camera, lens and exposure settings, and computes the histogram, clipping and average brightness.
-3. It packages the preview (resized to 1568px long edge), those settings and the histogram numbers for Claude:
-   - **Free (default):** you copy the photo and the instructions into a [Claude.ai](https://claude.ai) chat, then paste Claude's reply back. This uses your normal Claude.ai plan, so there's no extra cost.
-   - **Automatic (optional):** with an Anthropic API key, the site calls the Claude API itself in one click (paid per use).
+3. It works out the edits. Choose how in Settings:
+   - **Built-in engine (default):** instant, free, works offline, and nothing leaves your browser. It measures each Lightroom Color Mixer band, casts in snow and clouds, the sky, haze, foreground brightness and local contrast, then applies editing rules tuned for natural alpine landscapes and wildlife on the a7 III. Style and your "what are you going for" keywords (warmer, moodier, make the elk pop, sky, softer…) re-run it instantly.
+   - **Claude.ai copy & paste (free):** you paste the photo and instructions into a [Claude.ai](https://claude.ai) chat and paste the reply back. Claude actually *sees* the photo (subject, composition, crop), so use it as a second opinion. There's a button for it under the built-in results.
+   - **Claude API (paid):** one click with an Anthropic API key.
 4. You get the edits in the order to work through them in Lightroom, plus **Copy as text** and **Download .xmp preset**.
 
 The original RAW is read in memory only. It is never uploaded or stored. **GPS and all location data are never read or sent**; only camera, lens and exposure settings go to Claude.
@@ -30,21 +31,27 @@ a7 III specifics:
 - If you shot **S-Log2/S-Log3, HLG or Cine**, the UI flags it and Claude is told the preview is flat by design, so it won't over-correct contrast and saturation.
 - **Lens** comes from the LensModel tag, so Sigma, Tamron and Samyang E-mount lenses show correctly. Manual lenses show as "Unknown or manual lens".
 
-## Free mode (no API key)
+## What the built-in engine covers
 
-1. Drop a photo and click **Analyze (free)**.
+Profile, lens corrections, Exposure/Contrast/Highlights/Shadows/Whites/Blacks, white balance (as a shift from As Shot), Vibrance/Saturation, Texture/Clarity/Dehaze, tone curve, **Color Mixer per color** (sky hue/saturation/brightness, natural greens and yellows, fur and rock tones, stray purple/magenta), **Color Grading** (style-based splits adapted to the scene's light), masks (Sky, Linear Gradient for dark foregrounds, Subject + Background for telephoto wildlife, Luminance Range for blue snow), Detail by ISO, and vignette/grain.
+
+What it can't do: it measures the image but doesn't recognize what's in it, so it won't suggest a crop or know an elk from a rock. Telephoto focal lengths (135mm+) are treated as likely wildlife. Use the Claude second opinion for that.
+
+## Claude.ai mode (free, optional)
+
+1. Click **Ask Claude for a second opinion** under the results, or set Settings → How to analyze → *Claude.ai*.
 2. **Copy photo** and paste it into a new chat on Claude.ai. On a phone, use **Download photo** and attach it with **+**.
 3. **Copy instructions**, paste them into the same message, and send. Picking the most capable model in Claude.ai gives the best results.
 4. Copy Claude's whole reply (the copy icon under the answer), paste it into the box and click **Show my edits**.
 
-You get the same formatted list, Copy as text and .xmp preset as in automatic mode.
+You get the same kind of formatted list, Copy as text and .xmp preset as in automatic mode.
 
 ## Optional: automatic mode with an API key
 
 API use is billed per use and is separate from a Claude.ai subscription.
 
 1. Create an API key at [console.anthropic.com](https://console.anthropic.com/) → API Keys (it starts with `sk-ant-`).
-2. Open the site, click the **gear icon**, set **How to analyze** to *Automatic*, paste the key and click **Save**.
+2. Open the site, click the **gear icon**, set **How to analyze** to *Claude API*, paste the key and click **Save**.
 3. In the same dialog, choose **Lightroom** (cloud) or **Lightroom Classic** so the panel names match your app.
 
 > **The key lives in your browser's localStorage** and is sent directly from your browser to `api.anthropic.com`. That's fine for a personal tool, but anyone using the same browser profile could read it. Don't use the site on a shared computer, and "Remove key" in Settings clears it. The key is never committed to this repo.
@@ -90,5 +97,7 @@ js/schema.js     JSON schema + Lightroom slider ranges
 js/validate.js   clamp/round/drop no-op values
 js/render.js     ordered sections → HTML and copy text
 js/xmp.js        crs: preset writer
+js/auto/features.js  per-band color, neutrals, sky/snow/haze/foreground measurements
+js/auto/engine.js    built-in rules → Lightroom settings with reasons
 js/api.js        Claude call (streaming, structured output)
 ```

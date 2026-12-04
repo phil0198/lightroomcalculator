@@ -10,6 +10,8 @@ import { validateRecommendation } from "./validate.js";
 import { buildSections, sectionsToHtml, sectionsToText } from "./render.js";
 import { buildXmp, presetSettings } from "./xmp.js";
 import { buildChatPrompt, parseChatReply } from "./chat.js";
+import { measure, downsampleImageData } from "./auto/features.js";
+import { autoEdit } from "./auto/engine.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -22,7 +24,7 @@ const el = {
   lrVersionSelect: $("lrVersionSelect"), defaultStyleSelect: $("defaultStyleSelect"), clearKeyBtn: $("clearKeyBtn"),
   badge: $("lrVersionBadge"), modeSelect: $("modeSelect"), apiKeyRow: $("apiKeyRow"),
   manual: $("manual"), copyImgBtn: $("copyImgBtn"), dlImgBtn: $("dlImgBtn"), copyPromptBtn: $("copyPromptBtn"),
-  replyInput: $("replyInput"), parseReplyBtn: $("parseReplyBtn"),
+  replyInput: $("replyInput"), parseReplyBtn: $("parseReplyBtn"), secondOpinion: $("secondOpinion"), askClaudeBtn: $("askClaudeBtn"),
 };
 
 /** Current photo + last analysis. */
@@ -36,7 +38,7 @@ function refreshPrefsUI() {
   const p = getPrefs();
   fillStyles(el.styleSelect, el.styleSelect.value || p.style);
   el.badge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
-  el.analyzeBtn.textContent = p.mode === "api" ? "Analyze" : "Analyze (free)";
+  el.analyzeBtn.textContent = { auto: "Analyze", chat: "Analyze with Claude.ai", api: "Analyze with Claude" }[p.engine] || "Analyze";
 }
 fillStyles(el.styleSelect, getPrefs().style);
 refreshPrefsUI();
@@ -48,8 +50,8 @@ function openSettings() {
   const p = getPrefs();
   el.apiKeyInput.value = getApiKey();
   el.lrVersionSelect.value = p.lrVersion;
-  el.modeSelect.value = p.mode;
-  el.apiKeyRow.hidden = p.mode !== "api";
+  el.modeSelect.value = p.engine;
+  el.apiKeyRow.hidden = p.engine !== "api";
   fillStyles(el.defaultStyleSelect, p.style);
   el.dialog.showModal();
 }
@@ -58,7 +60,7 @@ el.dialog.addEventListener("close", () => {
   if (el.dialog.returnValue !== "save") return;
   setApiKey(el.apiKeyInput.value);
   const before = getPrefs();
-  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, mode: el.modeSelect.value });
+  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, engine: el.modeSelect.value });
   if (before.style !== el.defaultStyleSelect.value) el.styleSelect.value = el.defaultStyleSelect.value;
   refreshPrefsUI();
   // Re-render existing results with the other version's panel names.
@@ -149,6 +151,7 @@ async function handleFile(file) {
     const gammaWarning = gammaWarningText(exif, hist.stats);
     state.photo = {
       fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning, sendCanvas,
+      features: measure(downsampleImageData(full, 512)),
       sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
       isEmbeddedPreview: ex.isEmbeddedPreview,
     };
@@ -225,7 +228,9 @@ function buildRequestText(style, intent) {
 
 async function runAnalysis() {
   if (!state.photo || state.busy) return;
-  if (getPrefs().mode !== "api") { showManual(); return; }
+  const engine = getPrefs().engine;
+  if (engine === "auto") { runBuiltIn(); return; }
+  if (engine !== "api") { showManual(); return; }
   const apiKey = getApiKey();
   if (!apiKey) { showError("Add your Anthropic API key in Settings first.", { action: "Open settings", onAction: openSettings }); return; }
   hideError();
@@ -268,10 +273,37 @@ async function runAnalysis() {
   }
 }
 
-// ---------- free mode: copy/paste with Claude.ai ----------
-function showManual() {
+// ---------- built-in engine ----------
+function runBuiltIn() {
+  if (!state.photo) return;
   hideError();
-  el.results.hidden = true;
+  const p = state.photo;
+  const style = el.styleSelect.value, intent = el.intent.value.trim();
+  try {
+    const raw = autoEdit(p.features, p.hist.stats, p.exif, style, intent);
+    const rec = validateRecommendation(raw);
+    state.result = { rec, raw, cost: null, source: "Built-in", style, intent, lrVersion: getPrefs().lrVersion };
+    el.manual.hidden = true;
+    renderResult();
+  } catch (e) {
+    console.error(e);
+    showError(`The built-in analysis failed: ${e.message}`);
+  }
+}
+// Re-run instantly when the style or request changes after a built-in analysis.
+let intentTimer = null;
+el.styleSelect.addEventListener("change", () => { if (state.result?.source === "Built-in") runBuiltIn(); });
+el.intent.addEventListener("input", () => {
+  if (state.result?.source !== "Built-in") return;
+  clearTimeout(intentTimer);
+  intentTimer = setTimeout(runBuiltIn, 400);
+});
+el.askClaudeBtn.addEventListener("click", () => showManual(true));
+
+// ---------- free mode: copy/paste with Claude.ai ----------
+function showManual(keepResults = false) {
+  hideError();
+  if (keepResults !== true) el.results.hidden = true;
   el.manual.hidden = false;
   el.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -338,7 +370,11 @@ function renderResult() {
   const sections = buildSections(r.rec, ver);
   el.out.innerHTML = sectionsToHtml(r.rec, sections);
   r.text = sectionsToText(r.rec, sections, headerFor());
-  if (r.source === "Claude.ai") {
+  el.secondOpinion.hidden = r.source !== "Built-in";
+  if (r.source === "Built-in") {
+    el.cost.textContent = "Free · built-in analysis";
+    el.cost.title = "Calculated in your browser from the image's measurements. Nothing was sent anywhere.";
+  } else if (r.source === "Claude.ai") {
     el.cost.textContent = "Free · via your Claude.ai account";
     el.cost.title = "";
   } else if (r.cost) {

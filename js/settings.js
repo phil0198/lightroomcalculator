@@ -8,7 +8,7 @@ export function setApiKey(k) {
   else localStorage.removeItem(KEY);
 }
 export function getPrefs() {
-  try { return { lrVersion: "cloud", style: "Natural", mode: "free", ...JSON.parse(localStorage.getItem(PREFS) || "{}") }; }
-  catch { return { lrVersion: "cloud", style: "Natural", mode: "free" }; }
+  try { return { lrVersion: "cloud", style: "Natural", engine: "auto", ...JSON.parse(localStorage.getItem(PREFS) || "{}") }; }
+  catch { return { lrVersion: "cloud", style: "Natural", engine: "auto" }; }
 }
 export function setPrefs(p) { localStorage.setItem(PREFS, JSON.stringify({ ...getPrefs(), ...p })); }

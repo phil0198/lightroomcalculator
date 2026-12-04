@@ -18,7 +18,9 @@ export function presetSettings(rec) {
   if ("Exposure" in L) a.Exposure2012 = sgn(L.Exposure, 2);
   for (const k of ["Contrast", "Highlights", "Shadows", "Whites", "Blacks"]) if (k in L) a[`${k}2012`] = sgn(L[k]);
 
-  const C = Object.fromEntries(rec.color.map((x) => [x.slider, x.value]));
+  const rel = rec.color.filter((x) => x.relative);
+  if (rel.length) skipped.push(`White balance (${rel.map((x) => `${x.slider} ${x.value > 0 ? "+" : ""}${x.value}${x.slider === "Temp" ? " K" : ""}`).join(", ")} from As Shot)`);
+  const C = Object.fromEntries(rec.color.filter((x) => !x.relative).map((x) => [x.slider, x.value]));
   if ("Temp" in C) {
     a.WhiteBalance = "Custom";
     a.Temperature = String(C.Temp);
