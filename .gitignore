@@ -1,0 +1,15 @@
+# Never commit photos: RAW files can be large and may contain location data.
+samples/
+*.ARW
+*.arw
+*.CR2
+*.CR3
+*.NEF
+*.RAF
+*.ORF
+*.RW2
+*.DNG
+*.dng
+node_modules/
+_site/
+.DS_Store

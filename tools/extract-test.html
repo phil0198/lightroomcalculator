@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preview extraction test · Lightroom Calculator</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; background: #111214; color: #e8e9eb; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; } a { color: #6ea8ff; }
+  .drop { border: 2px dashed #2e3237; border-radius: 10px; padding: 28px; text-align: center; cursor: pointer; background: #1a1c1f; }
+  .drop.drag { border-color: #6ea8ff; }
+  .card { background: #1a1c1f; border: 1px solid #2e3237; border-radius: 10px; padding: 12px; margin-top: 12px; display: grid; grid-template-columns: 260px 1fr; gap: 14px; }
+  .card img { width: 100%; border-radius: 6px; background: #000; }
+  .ok { color: #8fd694; } .bad { color: #ffb4b4; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  td, th { text-align: left; padding: 2px 8px 2px 0; vertical-align: top; } th { color: #767c84; font-weight: 400; }
+  pre { white-space: pre-wrap; font-size: 12px; color: #a4a9b0; margin: 6px 0 0; }
+  @media (max-width: 640px) { .card { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>Preview extraction test</h1>
+<p>Drop one or more RAW files to check which embedded JPEGs are found and which one the app picks. Nothing is uploaded and no API call is made. <a href="../">← back to the app</a></p>
+<label class="drop" id="drop">Drop files here or tap to choose<input type="file" id="input" multiple hidden></label>
+<div id="out"></div>
+<script type="module">
+import { extractPreview } from "../js/raw/index.js";
+import { exifForApi } from "../js/exif.js";
+const drop = document.getElementById("drop"), input = document.getElementById("input"), out = document.getElementById("out");
+input.addEventListener("change", () => run([...input.files]));
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("drag"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("drag"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("drag"); run([...e.dataTransfer.files]); });
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const read = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsArrayBuffer(f); });
+async function run(files) {
+  for (const f of files) {
+    const card = document.createElement("div");
+    card.className = "card";
+    out.prepend(card);
+    const t0 = performance.now();
+    try {
+      const r = extractPreview(await read(f), f.name);
+      const ms = Math.round(performance.now() - t0);
+      const url = URL.createObjectURL(new Blob([r.preview.bytes], { type: r.preview.mime }));
+      const img = new Image();
+      img.src = url;
+      await img.decode().catch(() => {});
+      const decoded = img.naturalWidth ? `${img.naturalWidth}×${img.naturalHeight}` : "decode FAILED";
+      card.innerHTML = `<div><img src="${url}" alt=""></div><div>
+        <strong>${esc(f.name)}</strong> <span class="${img.naturalWidth ? "ok" : "bad"}">${img.naturalWidth ? "✓ preview OK" : "✗ preview did not decode"}</span>
+        <table>
+          <tr><th>Format</th><td>${r.format} · ${(f.size / 1e6).toFixed(1)} MB · parsed in ${ms} ms</td></tr>
+          <tr><th>Picked</th><td>${r.preview.width}×${r.preview.height} (decoded ${decoded}) from ${esc(r.preview.source)}</td></tr>
+          <tr><th>Orientation</th><td>${r.orientation}</td></tr>
+          <tr><th>All JPEGs</th><td>${r.candidates.map((c) => `${c.width}×${c.height} · ${(c.length / 1024).toFixed(0)} KB · ${esc(c.source)}`).join("<br>") || "n/a"}</td></tr>
+        </table>
+        <pre>Sent to API: ${esc(JSON.stringify(exifForApi(r.exif), null, 1))}</pre></div>`;
+    } catch (e) {
+      card.innerHTML = `<div></div><div><strong>${esc(f.name)}</strong> <span class="bad">✗ ${esc(e.message)}</span></div>`;
+    }
+  }
+}
+</script>
+</body>
+</html>

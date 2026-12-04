@@ -1,0 +1,314 @@
+import { STYLES, LR_VERSIONS, MODEL } from "./config.js";
+import { getApiKey, setApiKey, getPrefs, setPrefs } from "./settings.js";
+import { extractPreview, ExtractError } from "./raw/index.js";
+import { exifForApi, formatShutter } from "./exif.js";
+import { decodePreview, resizeCanvas, canvasToBase64Jpeg, getImageData } from "./image.js";
+import { computeHistogram, compactHistogram, drawHistogram, attachHistogramHover } from "./histogram.js";
+import { buildSystemPrompt, buildUserText, gammaWarningText } from "./prompt.js";
+import { analyzePhoto, AnalysisError } from "./api.js";
+import { validateRecommendation } from "./validate.js";
+import { buildSections, sectionsToHtml, sectionsToText } from "./render.js";
+import { buildXmp, presetSettings } from "./xmp.js";
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  dropzone: $("dropzone"), fileInput: $("fileInput"), dzEmpty: $("dzEmpty"), img: $("previewImg"),
+  gammaBanner: $("gammaBanner"), histWrap: $("histWrap"), histCanvas: $("histCanvas"), histTip: $("histTip"),
+  histStats: $("histStats"), exifList: $("exifList"), styleSelect: $("styleSelect"), intent: $("intentInput"),
+  analyzeBtn: $("analyzeBtn"), progress: $("progress"), error: $("errorBanner"), results: $("results"),
+  copyBtn: $("copyBtn"), xmpBtn: $("xmpBtn"), cost: $("costLabel"), xmpNote: $("xmpNote"), out: $("recOutput"),
+  settingsBtn: $("settingsBtn"), dialog: $("settingsDialog"), apiKeyInput: $("apiKeyInput"),
+  lrVersionSelect: $("lrVersionSelect"), defaultStyleSelect: $("defaultStyleSelect"), clearKeyBtn: $("clearKeyBtn"),
+  badge: $("lrVersionBadge"),
+};
+
+/** Current photo + last analysis. */
+const state = { photo: null, result: null, busy: false, abort: null, previewUrl: null };
+
+// ---------- setup ----------
+function fillStyles(select, value) {
+  select.innerHTML = STYLES.map((s) => `<option${s === value ? " selected" : ""}>${s}</option>`).join("");
+}
+function refreshPrefsUI() {
+  const p = getPrefs();
+  fillStyles(el.styleSelect, el.styleSelect.value || p.style);
+  el.badge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
+}
+fillStyles(el.styleSelect, getPrefs().style);
+refreshPrefsUI();
+
+el.settingsBtn.addEventListener("click", openSettings);
+function openSettings() {
+  const p = getPrefs();
+  el.apiKeyInput.value = getApiKey();
+  el.lrVersionSelect.value = p.lrVersion;
+  fillStyles(el.defaultStyleSelect, p.style);
+  el.dialog.showModal();
+}
+el.dialog.addEventListener("close", () => {
+  if (el.dialog.returnValue !== "save") return;
+  setApiKey(el.apiKeyInput.value);
+  const before = getPrefs();
+  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value });
+  if (before.style !== el.defaultStyleSelect.value) el.styleSelect.value = el.defaultStyleSelect.value;
+  refreshPrefsUI();
+  // Re-render existing results with the other version's panel names.
+  if (state.result) renderResult();
+  hideError();
+});
+el.clearKeyBtn.addEventListener("click", () => { el.apiKeyInput.value = ""; setApiKey(""); });
+if (!getApiKey()) setTimeout(() => showError("Add your Anthropic API key in Settings (gear icon) to run analyses.", { action: "Open settings", onAction: openSettings }), 0);
+
+// ---------- progress / errors ----------
+function setSteps(labels) {
+  el.progress.innerHTML = labels.map((l) => `<li><span>${l}</span><span class="detail"></span></li>`).join("");
+  el.progress.hidden = false;
+}
+function step(i, status, detail) {
+  const li = el.progress.children[i];
+  if (!li) return;
+  [...el.progress.children].forEach((x, j) => { if (j < i) { x.classList.remove("active"); x.classList.add("done"); } });
+  li.classList.toggle("active", status === "active");
+  li.classList.toggle("done", status === "done");
+  if (detail !== undefined) li.querySelector(".detail").textContent = detail;
+}
+function finishSteps() { [...el.progress.children].forEach((x) => { x.classList.remove("active"); x.classList.add("done"); }); }
+function showError(msg, { action, onAction } = {}) {
+  el.error.textContent = msg;
+  if (action) {
+    const b = document.createElement("button");
+    b.textContent = action;
+    b.style.marginLeft = "10px";
+    b.addEventListener("click", onAction);
+    el.error.append(b);
+  }
+  el.error.hidden = false;
+}
+function hideError() { el.error.hidden = true; }
+
+// ---------- file input ----------
+el.fileInput.addEventListener("change", () => { const f = el.fileInput.files?.[0]; if (f) handleFile(f); el.fileInput.value = ""; });
+el.dropzone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.fileInput.click(); } });
+["dragenter", "dragover"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.add("drag"); }));
+["dragleave", "drop"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.remove("drag"); }));
+el.dropzone.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) handleFile(f); });
+// Allow dropping anywhere on the page.
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer?.files?.[0]; if (f && !el.dropzone.contains(e.target)) handleFile(f); });
+
+function readAsArrayBuffer(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error("Couldn't read the file from disk."));
+    r.readAsArrayBuffer(file);
+  });
+}
+
+async function handleFile(file) {
+  state.abort?.abort();
+  hideError();
+  el.results.hidden = true;
+  el.gammaBanner.hidden = true;
+  state.result = null;
+  state.photo = null;
+  el.analyzeBtn.disabled = true;
+  setSteps(["Reading file", "Extracting embedded preview", "Reading camera data", "Computing histogram"]);
+  try {
+    step(0, "active", `${(file.size / 1e6).toFixed(1)} MB`);
+    const buffer = await readAsArrayBuffer(file);
+    step(1, "active");
+    const ex = extractPreview(buffer, file.name);
+    step(1, "done", `${ex.preview.width}×${ex.preview.height} ${ex.isEmbeddedPreview ? "embedded JPEG" : ex.format}`);
+    step(2, "active");
+    const exif = ex.exif;
+    step(3, "active");
+    const full = await decodePreview(ex.preview.bytes, ex.preview.mime, ex.orientation);
+    const hist = computeHistogram(getImageData(full));
+    const sendCanvas = resizeCanvas(full);
+    const imageBase64 = canvasToBase64Jpeg(sendCanvas);
+
+    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+    const blob = await new Promise((r) => sendCanvas.toBlob(r, "image/jpeg", 0.9));
+    state.previewUrl = URL.createObjectURL(blob);
+    el.img.src = state.previewUrl;
+    el.img.hidden = false;
+    el.dzEmpty.hidden = true;
+    el.dropzone.classList.add("has-image");
+
+    const gammaWarning = gammaWarningText(exif, hist.stats);
+    state.photo = {
+      fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning,
+      sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
+      isEmbeddedPreview: ex.isEmbeddedPreview,
+    };
+    finishSteps();
+    renderExif(exif, ex);
+    renderHistogram(hist);
+    if (exif.gammaKind === "log" || exif.gammaKind === "hlg" || exif.gammaKind === "cine") {
+      el.gammaBanner.textContent = `⚠ Shot in ${exif.pictureProfile}. The preview looks flat and washed out by design. Claude has been told not to over-correct contrast and saturation; the RAW itself isn't affected.`;
+      el.gammaBanner.hidden = false;
+    } else if (hist.stats.looksFlat) {
+      el.gammaBanner.textContent = "⚠ This preview looks unusually flat (possible log profile or heavy haze). Claude has been told not to over-correct.";
+      el.gammaBanner.hidden = false;
+    }
+    el.analyzeBtn.disabled = false;
+    setTimeout(() => { el.progress.hidden = true; }, 900);
+  } catch (e) {
+    console.error(e);
+    el.progress.hidden = true;
+    if (e instanceof ExtractError) showError(e.message);
+    else showError(`Couldn't process ${file.name}: ${e.message}`);
+  }
+}
+
+function renderExif(e, ex) {
+  const rows = [
+    ["Camera", [e.make, e.model].filter(Boolean).join(" ")],
+    ["Lens", e.lens + (e.lensSpec && !e.lens?.includes(e.lensSpec) ? ` (${e.lensSpec})` : "")],
+    ["Focal length", e.focalLength ? `${e.focalLength} mm` : ""],
+    ["Aperture", e.fNumber ? `f/${e.fNumber}` : ""],
+    ["Shutter", formatShutter(e.exposureTime)],
+    ["ISO", e.iso],
+    ["Exp. comp.", e.exposureCompensation !== undefined ? `${e.exposureCompensation > 0 ? "+" : ""}${+e.exposureCompensation.toFixed(2)} EV` : ""],
+    ["Mode", [e.exposureProgram, e.meteringMode].filter(Boolean).join(" · ")],
+    ["White balance", e.whiteBalance + (e.colorTemperatureSetting ? ` (${e.colorTemperatureSetting} K)` : "")],
+    ["Creative Style", e.creativeStyle],
+    ["Picture Profile", e.pictureProfile],
+    ["DRO", e.dynamicRangeOptimizer],
+    ["Preview", `${ex.preview.width}×${ex.preview.height} ${ex.isEmbeddedPreview ? "embedded JPEG" : ex.format}`],
+  ].filter(([, v]) => v !== undefined && v !== "" && v !== null && !String(v).startsWith("undefined"));
+  el.exifList.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${String(v).replace(/</g, "&lt;")}</dd>`).join("");
+  el.exifList.hidden = false;
+}
+
+function renderHistogram(hist) {
+  el.histWrap.hidden = false;
+  drawHistogram(el.histCanvas, hist);
+  const s = hist.stats;
+  el.histStats.innerHTML = [
+    ["Avg brightness", `${s.meanLuminancePct}% (${s.meanLuminance}/255)`],
+    ["Highlights clipped", `${s.highlightClipPct}% (any channel ${s.anyChannelClipPct}%)`],
+    ["Shadows clipped", `${s.shadowClipPct}%`],
+    ["Range (1st–99th pct)", `${s.percentiles.p1} – ${s.percentiles.p99}`],
+  ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+attachHistogramHover(el.histCanvas, el.histTip, () => state.photo?.hist);
+window.addEventListener("resize", () => { if (state.photo) drawHistogram(el.histCanvas, state.photo.hist); });
+
+// ---------- analysis ----------
+el.analyzeBtn.addEventListener("click", runAnalysis);
+
+async function runAnalysis() {
+  if (!state.photo || state.busy) return;
+  const apiKey = getApiKey();
+  if (!apiKey) { showError("Add your Anthropic API key in Settings first.", { action: "Open settings", onAction: openSettings }); return; }
+  hideError();
+  state.busy = true;
+  el.analyzeBtn.disabled = true;
+  el.analyzeBtn.textContent = "Analyzing…";
+  const p = state.photo;
+  const prefs = getPrefs();
+  const style = el.styleSelect.value;
+  const intent = el.intent.value.trim();
+  setSteps(["Preparing image & data (GPS removed)", `Sending to Claude (${MODEL})`, "Analyzing", "Validating slider values"]);
+  const controller = new AbortController();
+  state.abort = controller;
+  try {
+    step(0, "active");
+    const apiExif = exifForApi(p.exif);
+    const { stats } = p.hist;
+    const userText = buildUserText({
+      exif: apiExif,
+      stats: { ...stats, pixels: undefined },
+      histogram32: compactHistogram(p.hist.lum),
+      style, intent,
+      gammaWarning: p.gammaWarning,
+      previewInfo: p.isEmbeddedPreview
+        ? `the camera's embedded JPEG preview from a ${p.format} RAW file, ${p.previewSize}, sent at ${p.sentSize}`
+        : `a ${p.format} file (not a RAW), sent at ${p.sentSize}. Treat RAW-specific headroom advice accordingly`,
+    });
+    step(1, "active");
+    const res = await analyzePhoto({
+      apiKey, system: buildSystemPrompt(prefs.lrVersion), userText, imageBase64: p.imageBase64, signal: controller.signal,
+      onProgress: (msg) => { step(2, "active", msg); },
+    });
+    step(3, "active");
+    const rec = validateRecommendation(res.raw);
+    state.result = { rec, raw: res.raw, cost: res.cost, model: res.model, fallbackUsed: res.fallbackUsed, style, intent, lrVersion: prefs.lrVersion };
+    finishSteps();
+    renderResult();
+    setTimeout(() => { el.progress.hidden = true; }, 600);
+  } catch (e) {
+    console.error(e);
+    el.progress.hidden = true;
+    if (e instanceof AnalysisError) {
+      if (e.kind === "aborted") return;
+      const keyIssue = e.kind === "bad-key" || e.kind === "no-key";
+      showError(e.message, keyIssue ? { action: "Open settings", onAction: openSettings } : { action: "Retry", onAction: runAnalysis });
+    } else showError(`Unexpected error: ${e.message}`);
+  } finally {
+    state.busy = false;
+    el.analyzeBtn.disabled = !state.photo;
+    el.analyzeBtn.textContent = "Analyze";
+  }
+}
+
+function headerFor() {
+  const p = state.photo, e = p.exif, r = state.result;
+  const bits = [[e.make, e.model].filter(Boolean).join(" "), e.lens, e.focalLength && `${e.focalLength}mm`, e.fNumber && `f/${e.fNumber}`, formatShutter(e.exposureTime), e.iso && `ISO ${e.iso}`].filter(Boolean);
+  return {
+    title: `LIGHTROOM EDITS: ${p.fileName}`,
+    subtitle: `${bits.join(" · ")}\nStyle: ${r.style}${r.intent ? ` (“${r.intent}”)` : ""} · ${LR_VERSIONS[getPrefs().lrVersion]}`,
+  };
+}
+
+function renderResult() {
+  const r = state.result;
+  const ver = getPrefs().lrVersion;
+  const sections = buildSections(r.rec, ver);
+  el.out.innerHTML = sectionsToHtml(r.rec, sections);
+  r.text = sectionsToText(r.rec, sections, headerFor());
+  if (r.cost) {
+    el.cost.textContent = `≈ $${r.cost.usd.toFixed(3)} · ${r.cost.inputTokens.toLocaleString()} in / ${r.cost.outputTokens.toLocaleString()} out tokens${r.fallbackUsed ? ` · answered by fallback model ${r.model}` : ""}`;
+    el.cost.title = "Estimated from the token counts the API returned, at list prices. Thinking tokens are billed as output.";
+  }
+  const { skipped } = presetSettings(r.rec);
+  el.xmpNote.textContent = `The preset includes the global sliders. Not included (set by hand): ${skipped.join("; ")}.`;
+  el.results.hidden = false;
+}
+
+// ---------- copy / download ----------
+el.copyBtn.addEventListener("click", async () => {
+  const text = state.result?.text;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = Object.assign(document.createElement("textarea"), { value: text });
+    document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  }
+  flash(el.copyBtn, "Copied ✓");
+});
+
+el.xmpBtn.addEventListener("click", () => {
+  const r = state.result;
+  if (!r) return;
+  const base = state.photo.fileName.replace(/\.[^.]+$/, "");
+  const name = `LRCalc ${base} ${r.style}`;
+  const xml = buildXmp(r.rec, {
+    name,
+    description: `Generated for ${state.photo.fileName}. Start from profile: ${r.rec.profile.name}.`,
+  });
+  const url = URL.createObjectURL(new Blob([xml], { type: "application/rdf+xml" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: `${name.replace(/[^\w\- &]+/g, "").replace(/\s+/g, "_")}.xmp` });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  flash(el.xmpBtn, "Downloaded ✓");
+});
+
+function flash(btn, text) {
+  const old = btn.textContent;
+  btn.textContent = text;
+  setTimeout(() => { btn.textContent = old; }, 1500);
+}

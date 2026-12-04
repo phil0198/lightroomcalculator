@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#111214">
+<title>Lightroom Calculator</title>
+<link rel="stylesheet" href="css/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23222'/%3E%3Cpath d='M6 24 L13 12 L18 19 L21 15 L26 24Z' fill='%236ea8ff'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <h1>Lightroom Calculator</h1>
+  <span class="lr-version" id="lrVersionBadge"></span>
+  <button class="icon-btn" id="settingsBtn" aria-label="Settings" title="Settings">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1L11 21h4l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
+  </button>
+</header>
+
+<main class="layout">
+  <!-- Left: sticky image + histogram + EXIF -->
+  <aside class="viewer" id="viewer">
+    <label class="dropzone" id="dropzone" tabindex="0">
+      <input type="file" id="fileInput" accept=".arw,.ARW,.srf,.sr2,.jpg,.jpeg,.png,image/jpeg,image/png,image/x-sony-arw,image/*" hidden>
+      <div class="dz-empty" id="dzEmpty">
+        <strong>Drop a RAW photo here</strong>
+        <span>or tap to choose a file. Sony .ARW (JPEG/PNG also work)</span>
+        <small>Your file stays in this browser. Only a resized preview is sent for analysis.</small>
+      </div>
+      <img id="previewImg" alt="Photo preview" hidden>
+    </label>
+    <div class="banner warn" id="gammaBanner" hidden></div>
+    <div class="hist-wrap" id="histWrap" hidden>
+      <canvas id="histCanvas" aria-label="Histogram"></canvas>
+      <div class="hist-tip" id="histTip" hidden></div>
+      <div class="legend" aria-hidden="true"><i class="r"></i>R <i class="g"></i>G <i class="b"></i>B <i class="l"></i>Luminance</div>
+      <dl class="stats" id="histStats"></dl>
+    </div>
+    <dl class="exif" id="exifList" hidden></dl>
+  </aside>
+
+  <!-- Right: controls + results -->
+  <section class="panel">
+    <div class="controls">
+      <label>Style
+        <select id="styleSelect"></select>
+      </label>
+      <label class="grow">What are you going for? <span class="opt">(optional)</span>
+        <input type="text" id="intentInput" placeholder="e.g. make the elk pop, warmer golden-hour feel" maxlength="300">
+      </label>
+      <button class="primary" id="analyzeBtn" disabled>Analyze</button>
+    </div>
+
+    <ol class="progress" id="progress" hidden></ol>
+    <div class="banner error" id="errorBanner" role="alert" hidden></div>
+
+    <div id="results" hidden>
+      <div class="result-actions">
+        <button id="copyBtn">Copy as text</button>
+        <button id="xmpBtn">Download .xmp preset</button>
+        <span class="cost" id="costLabel"></span>
+      </div>
+      <p class="xmp-note" id="xmpNote"></p>
+      <div id="recOutput" class="rec"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="settingsDialog">
+  <form method="dialog" id="settingsForm">
+    <h2>Settings</h2>
+    <label>Anthropic API key
+      <input type="password" id="apiKeyInput" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+    </label>
+    <p class="hint">Stored only in this browser's localStorage and sent only to api.anthropic.com. Don't use this site on a shared computer.</p>
+    <label>Lightroom version
+      <select id="lrVersionSelect">
+        <option value="cloud">Lightroom (cloud / Creative Cloud app)</option>
+        <option value="classic">Lightroom Classic</option>
+      </select>
+    </label>
+    <label>Default style
+      <select id="defaultStyleSelect"></select>
+    </label>
+    <div class="dialog-actions">
+      <button type="button" id="clearKeyBtn" class="danger">Remove key</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="save" class="primary" id="saveSettingsBtn">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
