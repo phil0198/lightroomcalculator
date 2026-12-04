@@ -40,6 +40,8 @@ function refreshPrefsUI() {
 }
 fillStyles(el.styleSelect, getPrefs().style);
 refreshPrefsUI();
+const buildEl = document.querySelector(".build");
+if (buildEl?.textContent.startsWith("__")) buildEl.textContent = "dev";
 
 el.settingsBtn.addEventListener("click", openSettings);
 function openSettings() {

@@ -30,6 +30,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 .topbar h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .2px; }
 .lr-version { color: var(--text-3); font-size: 13px; margin-right: auto; }
+.build { color: var(--text-3); font-size: 11px; opacity: .7; }
 .icon-btn { background: none; border: 0; padding: 8px; border-radius: 8px; color: var(--text-2); cursor: pointer; }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
 
