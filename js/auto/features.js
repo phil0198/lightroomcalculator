@@ -44,6 +44,11 @@ export function measure(img) {
   const rows = { top: [0, 0], mid: [0, 0], bot: [0, 0] };
   const center = [0, 0], surround = [0, 0];
   let colorful = 0;
+  // Spatial profiles: 24 row bands (luminance, sky share), 24 column bands, and a 6×4 grid.
+  const NB = 24, GX = 6, GY = 4;
+  const rowY = new Float64Array(NB), rowSky = new Float64Array(NB), rowN = new Float64Array(NB);
+  const colY = new Float64Array(NB), colN = new Float64Array(NB);
+  const cell = Array.from({ length: GX * GY }, () => ({ y: 0, warm: 0, sat: 0, sky: 0, n: 0 }));
 
   for (let y = 0, i = 0, p = 0; y < H; y++) {
     const fy = y / H;
@@ -80,6 +85,12 @@ export function measure(img) {
         if (fy < 0.4) B.topN++;
       }
       // Sky: upper half, blue/aqua and reasonably bright, or bright near-white (overcast / cloud).
+      const rb = Math.min(NB - 1, Math.floor(fy * NB)), cb = Math.min(NB - 1, Math.floor(fx * NB));
+      const ci = Math.min(GY - 1, Math.floor(fy * GY)) * GX + Math.min(GX - 1, Math.floor(fx * GX));
+      const skyPix = fy < 0.6 && ((d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1) || (sat < 0.1 && yv > 0.82 && fy < 0.4));
+      rowY[rb] += yv; rowN[rb]++; if (skyPix) rowSky[rb]++;
+      colY[cb] += yv; colN[cb]++;
+      const C = cell[ci]; C.y += yv; C.warm += r - b; C.sat += sat; C.n++; if (skyPix) C.sky++;
       if (fy < 0.5) {
         const isBlue = d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1;
         const isWhiteSky = sat < 0.1 && yv > 0.82 && fy < 0.35;
@@ -94,11 +105,14 @@ export function measure(img) {
 
   // Local contrast (mean |Y - 4-neighbour average|) and haze (dark channel over mid-tone blocks).
   let lc = 0, lcN = 0;
+  const cellLc = new Float64Array(GX * GY), cellLcN = new Float64Array(GX * GY);
   for (let y = 1; y < H - 1; y += 2) {
     for (let x = 1; x < W - 1; x += 2) {
       const p = y * W + x;
-      lc += Math.abs(Y[p] - (Y[p - 1] + Y[p + 1] + Y[p - W] + Y[p + W]) / 4);
-      lcN++;
+      const v = Math.abs(Y[p] - (Y[p - 1] + Y[p + 1] + Y[p - W] + Y[p + W]) / 4);
+      lc += v; lcN++;
+      const ci = Math.min(GY - 1, Math.floor((y / H) * GY)) * GX + Math.min(GX - 1, Math.floor((x / W) * GX));
+      cellLc[ci] += v; cellLcN[ci]++;
     }
   }
   const BS = 8;
@@ -130,7 +144,20 @@ export function measure(img) {
     topFrac: B.n ? B.topN / B.n : 0,
   }));
   const topHalf = Math.max(1, Math.round(N / 2));
+  const rowsProfile = Array.from(rowY, (v, i) => ({ y: v / Math.max(1, rowN[i]), sky: rowSky[i] / Math.max(1, rowN[i]) }));
+  // Skyline: bottom of the run of mostly-sky rows starting at the top (0..1 from the top; 0 = no sky).
+  let skyline = 0;
+  for (let i = 0; i < NB && rowsProfile[i].sky > 0.5; i++) skyline = (i + 1) / NB;
+  // The ridgeline usually sits a little below the last mostly-sky band.
+  if (skyline) { let i = Math.round(skyline * NB); while (i < NB && rowsProfile[i].sky > 0.15) i++; skyline = Math.min(0.9, i / NB); }
+  const grid = cell.map((c, i) => ({
+    gx: i % GX, gy: Math.floor(i / GX), cx: ((i % GX) + 0.5) / GX, cy: (Math.floor(i / GX) + 0.5) / GY,
+    y: c.y / Math.max(1, c.n), warm: c.warm / Math.max(1, c.n), sat: c.sat / Math.max(1, c.n), sky: c.sky / Math.max(1, c.n),
+    lc: cellLc[i] / Math.max(1, cellLcN[i]),
+  }));
   return {
+    rowsProfile, skyline, grid,
+    colsProfile: Array.from(colY, (v, i) => v / Math.max(1, colN[i])),
     W, H, N,
     meanLinear: sumLin / N,
     meanSat: sumSat / N,

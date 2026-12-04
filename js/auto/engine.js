@@ -407,6 +407,9 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
 
   // ---------- Masks ----------
   const masks = [];
+  // Geometric masks use where light and detail actually sit in the frame.
+  const rowsP = f.rowsProfile || [];
+  const skyline = f.skyline || 0;
   if (skyPresent && (f.sky.y > 0.72 || f.sky.clip > 0.01 || overcastSky || intent.has("sky") || style === "Moody")) {
     const adj = [];
     let e = f.sky.y > 0.72 ? -(0.2 + (f.sky.y - 0.72) * 1.5) : -0.15;
@@ -418,12 +421,19 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     adj.push({ slider: "Dehaze", value: overcastSky ? 12 : style === "Bright & Airy" ? 0 : 6 });
     if (overcastSky) adj.push({ slider: "Contrast", value: 10 });
     else if (f.sky.sat < 0.3 && style !== "Bright & Airy") adj.push({ slider: "Saturation", value: 8 });
-    masks.push({ name: "Sky", type: "Sky", invert: false, instructions: "Check the edge along the ridgeline and subtract any snow or rock it grabbed.",
+    masks.push({ name: "Sky", type: "Sky", invert: false, instructions: `Check the edge along the ridgeline and subtract any snow or rock it grabbed.${skyline ? ` If the AI mask struggles, use a Linear Gradient from the top edge down to the skyline, about ${pct(skyline)} down, instead.` : ""}`,
       adjustments: adj, why: overcastSky ? "A bright, overcast sky pulls the eye; bringing it down adds weight and cloud texture." : `The sky is the brightest area (${Math.round(f.sky.y * 100)}%); darkening it slightly balances the frame and shows cloud detail.` });
   }
   if (darkForeground) {
     const lift = clamp((0.32 - f.rows.bot) * 1.5, 0.15, 0.45);
-    masks.push({ name: "Foreground", type: "Linear Gradient", invert: false, instructions: "Drag from the bottom edge up to roughly a third of the frame (stop below the subject or ridgeline).",
+    // Where does the dark foreground end? Scan down from the skyline for the first clearly darker band.
+    let endFromTop = 2 / 3;
+    if (rowsP.length) {
+      const start = Math.max(Math.round((skyline || 0.4) * rowsP.length), Math.round(rowsP.length * 0.4));
+      for (let i = start; i < rowsP.length; i++) if (rowsP[i].y < f.rows.mid * 0.8) { endFromTop = i / rowsP.length; break; }
+    }
+    const upFromBottom = clamp(1 - endFromTop, 0.2, 0.5);
+    masks.push({ name: "Foreground", type: "Linear Gradient", invert: false, instructions: `Drag from the bottom edge up to about ${pct(upFromBottom)} of the frame height (where the foreground gets dark)${hasPeople ? "; the People masks already handle the faces" : ""}.`,
       adjustments: [{ slider: "Exposure", value: Math.round(lift * 20) / 20 }, { slider: "Shadows", value: 20 }, { slider: "Texture", value: 5 }],
       why: `The bottom third is much darker (${Math.round(f.rows.bot * 100)}% vs ${Math.round(f.rows.mid * 100)}% in the middle); lifting it locally keeps the sky untouched.` });
     issues.push("the foreground falls into shadow");
@@ -485,6 +495,74 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
       adjustments: [{ slider: "Temp", value: 6 }, { slider: "Saturation", value: -12 }, { slider: "Whites", value: 5 }],
       why: "The snow still reads blue; neutralizing it locally keeps the sky's color intact." });
   }
+
+  const extra = [];
+  const grid = f.grid || [];
+  // Bright top band without a blue sky (white overcast, backlit haze): top-down gradient.
+  if (!skyPresent && f.rows.top - f.rows.mid > 0.2) {
+    let end = 0.33;
+    for (let i = 0; i < rowsP.length; i++) if (rowsP[i].y < f.rows.mid + 0.1) { end = i / rowsP.length; break; }
+    extra.push({ pri: 2, m: { name: "Bright top", type: "Linear Gradient", invert: false, instructions: `Drag from the top edge down to about ${pct(clamp(end, 0.15, 0.5))} of the frame.`,
+      adjustments: [{ slider: "Exposure", value: -0.3 }, { slider: "Highlights", value: -20 }, { slider: "Dehaze", value: 8 }],
+      why: `The top of the frame is much brighter than the middle (${pct(f.rows.top)} vs ${pct(f.rows.mid)}) and pulls the eye out of the picture.` } });
+  }
+  // Uneven light left vs right.
+  const cols = f.colsProfile || [];
+  if (cols.length) {
+    const avg = (a, b) => cols.slice(a, b).reduce((x, y) => x + y, 0) / (b - a);
+    const L = avg(0, 6), R = avg(cols.length - 6, cols.length);
+    if (Math.abs(L - R) > 0.12) {
+      const side = L > R ? "left" : "right";
+      extra.push({ pri: 2, m: { name: `Bright ${side} side`, type: "Linear Gradient", invert: false, instructions: `Drag from the ${side} edge toward the center, ending about a third of the way across.`,
+        adjustments: [{ slider: "Exposure", value: -Math.round(clamp(Math.abs(L - R) * 1.5, 0.15, 0.5) * 20) / 20 }, { slider: "Highlights", value: -15 }],
+        why: `The ${side} side is noticeably brighter (${pct(Math.max(L, R))} vs ${pct(Math.min(L, R))}); evening it out keeps the eye in the frame.` } });
+    }
+  }
+  // Warm glow: brightest warm area in the upper half (low sun, golden light on peaks).
+  if (grid.length && (golden || style === "Film" || style === "Bright & Airy" || intent.has("warmer"))) {
+    const sun = grid.filter((c) => c.cy < 0.6 && c.warm > 0.08 && c.y > 0.6).sort((a, b) => b.y - a.y)[0];
+    if (sun) {
+      extra.push({ pri: 3, m: { name: "Warm glow", type: "Radial Gradient", invert: false, instructions: `Draw a large oval centered on the ${where(sun.cx, sun.cy)} (the brightest warm area), Feather 100, covering about a quarter of the frame.`,
+        adjustments: [{ slider: "Temp", value: 12 }, { slider: "Exposure", value: 0.1 }, { slider: "Highlights", value: -10 }],
+        why: "Echoes the direction of the light so the warmth feels like it comes from the sun, not a filter." } });
+    }
+  }
+  // Spotlight on people: darken softly around the group (environmental portraits).
+  if (faces.length && !closePortrait && style !== "Bright & Airy") {
+    const x0 = Math.min(...faces.map((x) => x.x)), x1 = Math.max(...faces.map((x) => x.x + x.w));
+    const y0 = Math.min(...faces.map((x) => x.y));
+    const cx = (x0 + x1) / 2, cy = Math.min(0.85, y0 + (1 - y0) * 0.35);
+    extra.push({ pri: 2, m: { name: "Around the people", type: "Radial Gradient", invert: true, instructions: `Draw an oval around the ${faces.length > 1 ? "group" : "person"} (centered ${where(cx, cy)}, about ${pct(clamp((x1 - x0) * 2.2, 0.25, 0.8))} of the frame wide, heads to waist), Feather 100, then tick Invert so it affects everything outside.`,
+      adjustments: [{ slider: "Exposure", value: -0.15 }, { slider: "Saturation", value: -5 }],
+      why: "A soft, invisible spotlight: the surroundings drop slightly so the eye goes to the people first." } });
+  }
+  // Edges brighter than the center: custom vignette with an inverted radial (better than post-crop vignette).
+  if (grid.length === 24) {
+    const at = (gx, gy) => grid[gy * 6 + gx];
+    const corners = skyPresent ? [at(0, 3), at(5, 3)] : [at(0, 0), at(5, 0), at(0, 3), at(5, 3)];
+    const centerY = [at(2, 1), at(3, 1), at(2, 2), at(3, 2)].reduce((a, c) => a + c.y, 0) / 4;
+    const cornerY = corners.reduce((a, c) => a + c.y, 0) / corners.length;
+    if (cornerY - centerY > 0.08 && !faces.length) {
+      extra.push({ pri: 3, m: { name: "Edges", type: "Radial Gradient", invert: true, instructions: "Draw an oval covering most of the frame, Feather 100, and tick Invert so only the edges and corners change.",
+        adjustments: [{ slider: "Exposure", value: -0.2 }, { slider: "Highlights", value: -10 }],
+        why: `The ${skyPresent ? "lower corners" : "corners"} are brighter than the center (${pct(cornerY)} vs ${pct(centerY)}); a shaped vignette keeps attention in the middle more naturally than the Effects vignette.` } });
+    }
+    // Point of interest: the most detailed non-sky area away from the edges, in landscapes only.
+    if (!hasPeople && !wildlife && style !== "Bright & Airy") {
+      const inner = grid.filter((c) => c.gx > 0 && c.gx < 5 && c.gy > 0 && c.gy < 3 && c.sky < 0.3);
+      const ground = grid.filter((c) => c.sky < 0.3).map((c) => c.lc).sort((a, b) => a - b);
+      const med = ground[Math.floor(ground.length / 2)] || 0;
+      const best = inner.sort((a, b) => b.lc - a.lc)[0];
+      if (best && med && best.lc > med * 1.4) {
+        extra.push({ pri: 4, m: { name: "Point of interest", type: "Radial Gradient", invert: false, instructions: `Draw an oval over the ${where(best.cx, best.cy)} (the most detailed area in the scene), about a third of the frame wide, Feather 100. Move it onto your actual subject if that's somewhere else.`,
+          adjustments: [{ slider: "Exposure", value: 0.1 }, { slider: "Texture", value: 5 }, { slider: "Clarity", value: 5 }],
+          why: "A gentle lift on the main area of detail guides the eye there first. Viewers look at the brightest, most detailed part of a picture." } });
+      }
+    }
+  }
+  // Keep the list practical: at most 7 masks, AI masks first.
+  extra.sort((a, b) => a.pri - b.pri);
+  for (const x of extra) if (masks.length < 7) masks.push(x.m);
 
   // ---------- Detail ----------
   const lifted = Math.max(0, sh) + (darkForeground ? 20 : 0);
@@ -550,3 +628,13 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
 }
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const pct = (v) => `${Math.round(v * 100)}%`;
+/** "upper-left", "center", "lower-right"… for a point in 0..1 coordinates. */
+function where(cx, cy) {
+  const v = cy < 0.34 ? "upper" : cy < 0.67 ? "middle" : "lower";
+  const h = cx < 0.34 ? "left" : cx < 0.67 ? "center" : "right";
+  if (v === "middle" && h === "center") return "center of the frame";
+  if (v === "middle") return `${h} side, halfway down`;
+  if (h === "center") return `${v} center`;
+  return `${v}-${h}`;
+}
