@@ -29,7 +29,7 @@ const el = Object.fromEntries([
   "secondOpinion", "askClaudeBtn", "faceLayer", "peopleRow", "peopleChk", "peopleStatus", "seriesRow", "seriesChk", "seriesStatus",
   "filmstrip", "refineBox", "refineForm", "refineInput", "refineChips", "refineMsg", "chatRefine", "copyFollowupBtn", "chatRefineReply",
   "chatRefineApplyBtn", "historyBtn", "historyDialog", "historyList", "clearHistoryBtn",
-  "intro", "stage", "afterCanvas", "maskLayer", "divider", "lblBefore", "lblAfter", "compareBtn", "masksBtn", "ambient", "openBtn", "histZone",
+  "intro", "themeSelect", "stage", "afterCanvas", "maskLayer", "divider", "lblBefore", "lblAfter", "compareBtn", "masksBtn", "ambient", "openBtn", "histZone",
 ].map((id) => [id, $(id)]));
 el.img = el.previewImg; el.intent = el.intentInput; el.error = el.errorBanner; el.out = el.recOutput; el.cost = el.costLabel;
 
@@ -67,16 +67,24 @@ function openSettings() {
   el.apiKeyInput.value = getApiKey();
   el.lrVersionSelect.value = p.lrVersion;
   el.modeSelect.value = p.engine;
+  el.themeSelect.value = p.theme || "pro";
   el.apiKeyRow.hidden = p.engine !== "api";
   fillStyles(el.defaultStyleSelect, p.style);
   el.settingsDialog.showModal();
 }
 el.modeSelect.addEventListener("change", () => { el.apiKeyRow.hidden = el.modeSelect.value !== "api"; });
+// Live preview of the look while the dialog is open.
+el.themeSelect.addEventListener("change", () => applyTheme(el.themeSelect.value));
+function applyTheme(t = getPrefs().theme || "pro") {
+  if (t === "pro") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t;
+}
 el.settingsDialog.addEventListener("close", () => {
-  if (el.settingsDialog.returnValue !== "save") return;
+  if (el.settingsDialog.returnValue !== "save") { applyTheme(); return; }
   setApiKey(el.apiKeyInput.value);
   const before = getPrefs();
-  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, engine: el.modeSelect.value });
+  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, engine: el.modeSelect.value, theme: el.themeSelect.value });
+  applyTheme();
   if (before.style !== el.defaultStyleSelect.value) el.styleSelect.value = el.defaultStyleSelect.value;
   refreshPrefsUI();
   if (active()?.result) renderResult();

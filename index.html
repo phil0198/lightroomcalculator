@@ -7,6 +7,8 @@
 <meta name="theme-color" content="#111214">
 <title>Lightroom Calculator</title>
 <link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/themes.css">
+<script>try{var t=JSON.parse(localStorage.getItem("lrcalc.prefs")||"{}").theme;if(t&&t!=="pro")document.documentElement.dataset.theme=t;}catch(e){}</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23222'/%3E%3Cpath d='M6 24 L13 12 L18 19 L21 15 L26 24Z' fill='%236ea8ff'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -192,6 +194,14 @@
     </label>
     <label>Default style
       <select id="defaultStyleSelect"></select>
+    </label>
+    <label>Look
+      <select id="themeSelect">
+        <option value="pro">Pro editor (dark, Lightroom-like)</option>
+        <option value="journal">Field journal (warm, earthy)</option>
+        <option value="gallery">Gallery (light, minimal)</option>
+        <option value="bold">Bold (black, high contrast)</option>
+      </select>
     </label>
     <div class="dialog-actions">
       <button type="button" id="clearKeyBtn" class="danger">Remove key</button>

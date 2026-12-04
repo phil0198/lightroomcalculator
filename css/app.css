@@ -86,11 +86,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .divider span::before, .divider span::after { content: ""; position: absolute; top: 10px; border: 5px solid transparent; }
 .divider span::before { left: 3px; border-right-color: #333; }
 .divider span::after { right: 3px; border-left-color: #333; }
-.stage-label { position: absolute; top: 10px; font-size: 11px; line-height: 1; letter-spacing: .06em; text-transform: uppercase; background: rgba(0,0,0,.55); padding: 5px 8px; border-radius: 6px; backdrop-filter: blur(6px); pointer-events: none; }
+.stage-label { color: #fff; position: absolute; top: 10px; font-size: 11px; line-height: 1; letter-spacing: .06em; text-transform: uppercase; background: rgba(0,0,0,.55); padding: 5px 8px; border-radius: 6px; backdrop-filter: blur(6px); pointer-events: none; }
 .stage-label.before { left: 10px; }
 .stage-label.after { right: 10px; }
 .stage-tools { position: absolute; bottom: 10px; right: 10px; display: flex; gap: 6px; line-height: 1.2; }
-.pill { min-height: 0; padding: 6px 11px; font-size: 12px; border-radius: 999px; background: rgba(10,10,12,.62); border: 1px solid rgba(255,255,255,.16); backdrop-filter: blur(8px); }
+.pill { color: #fff; min-height: 0; padding: 6px 11px; font-size: 12px; border-radius: 999px; background: rgba(10,10,12,.62); border: 1px solid rgba(255,255,255,.16); backdrop-filter: blur(8px); }
 .pill[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 .mask-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .mask-layer .fill { fill: rgba(255, 64, 64, .28); }
