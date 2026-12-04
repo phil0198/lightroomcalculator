@@ -92,7 +92,9 @@ export function measure(img) {
       // Sky: upper half, blue/aqua and reasonably bright, or bright near-white (overcast / cloud).
       const rb = Math.min(NB - 1, Math.floor(fy * NB)), cb = Math.min(NB - 1, Math.floor(fx * NB));
       const ci = Math.min(GY - 1, Math.floor(fy * GY)) * GX + Math.min(GX - 1, Math.floor(fx * GX));
-      const skyPix = (d > 0.06 && h > 190 && h < 255 && yv > 0.25 && sat > 0.22) || (fy < 0.6 && d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1) || (sat < 0.1 && yv > 0.82 && fy < 0.4);
+      // Sky is smooth; rippled water and foliage aren't. Compare with the pixel to the left and above.
+      const rough = x > 0 && y > 0 ? Math.abs(yv - Y[p - 1]) + Math.abs(yv - Y[p - W]) : 0;
+      const skyPix = rough < 0.03 && ((d > 0.06 && h > 190 && h < 255 && yv > 0.25 && sat > 0.22) || (fy < 0.6 && d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1) || (sat < 0.1 && yv > 0.82 && fy < 0.4));
       if (skyPix) isSky[p] = 1;
       else {
         nsN++; nsSat += sat; nsHist[Math.min(63, Math.floor(yv * 64))]++;

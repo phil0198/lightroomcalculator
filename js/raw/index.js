@@ -25,6 +25,7 @@ export function detectFormat(buffer, name = "") {
   if (b.length < 12) return "UNKNOWN";
   if (b[0] === 0xff && b[1] === 0xd8) return "JPEG";
   if (b[0] === 0x89 && ascii(1, 4) === "PNG") return "PNG";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "WEBP";
   if (ascii(4, 8) === "ftyp") {
     const brand = ascii(8, 12);
     if (brand === "crx ") return "CR3";
@@ -113,10 +114,19 @@ export function extractPreview(buffer, name = "") {
     };
   }
 
+  if (format === "WEBP") {
+    // The browser decodes WebP itself; dimensions come from the decoded image.
+    return {
+      format,
+      preview: { bytes: new Uint8Array(buffer), width: null, height: null, source: "WebP file", mime: "image/webp" },
+      candidates: [], exif: {}, orientation: 1, isEmbeddedPreview: false,
+    };
+  }
+
   if (PHASE2[format]) {
     throw new ExtractError(`${PHASE2[format]} files aren't supported yet. Phase 1 handles Sony .ARW (plus JPEG/PNG). ${PHASE2[format]} support is planned for Phase 2.`, { format, code: "unsupported" });
   }
-  throw new ExtractError(`Unrecognized file type${name ? ` (${name})` : ""}. Expected a Sony .ARW, JPEG or PNG.`, { format, code: "unknown" });
+  throw new ExtractError(`Unrecognized file type${name ? ` (${name})` : ""}. Expected a Sony .ARW, JPEG, PNG or WebP.`, { format, code: "unknown" });
 }
 
 /** Offset of the TIFF header inside a JPEG's APP1 "Exif" segment, or null. */

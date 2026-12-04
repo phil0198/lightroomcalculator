@@ -23,7 +23,7 @@ The original RAW is read in memory only. It is never uploaded or stored. **GPS a
 | Format | Status |
 |---|---|
 | Sony **.ARW** (compressed and uncompressed) | ✅ Phase 1, tested on real a7 III files |
-| JPEG / PNG | ✅ fallback (no RAW headroom) |
+| JPEG / PNG / WebP | ✅ fallback (no RAW headroom; finished photos get gentler changes) |
 | .CR3, .CR2, .NEF, .RAF, .ORF, .RW2, .DNG, HEIC | Phase 2 (clear "not yet supported" message for now) |
 
 a7 III specifics:
@@ -43,7 +43,11 @@ Profile, lens corrections, Exposure/Contrast/Highlights/Shadows/Whites/Blacks, w
 
 The "People in this photo" checkbox lets you override it if a face was missed (very small, turned away) or should be ignored.
 
-What it can't do: it measures the image but doesn't recognize what's in it, so it won't suggest a crop or know an elk from a rock. Telephoto focal lengths (135mm+) are treated as likely wildlife. Use the Claude second opinion for that.
+**Animals:** a small object detector (MediaPipe EfficientDet-Lite0, Apache-2.0) runs in your browser and outlines animals with a dashed box. It can't name the species (a moose reads as "horse", an elk as "cow"), but it knows where the animal is. The Subject mask is described at that spot, dark fur gets a gentle local lift, and a smaller animal in its habitat gets a soft inverted-radial spotlight instead of a Background mask. It also stops the face detector from mistaking an animal's head for a person.
+
+**Calibration:** the Natural style is tuned toward the photographer's own finished wildlife edits: midtones around 37%, dark forests kept dark, rich meadow greens kept. Finished JPEGs (no RAW headroom) get smaller changes, and files without camera data skip lens and ISO advice.
+
+What it can't do: it measures the image but doesn't recognize what's in it, so it won't suggest a crop or know an elk from a rock. Detected animals, or telephoto focal lengths (135mm+), switch on the wildlife rules. Use the Claude second opinion for that.
 
 ## Refine, history and series
 

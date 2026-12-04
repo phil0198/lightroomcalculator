@@ -6,7 +6,7 @@ const toMin = (t) => (t ? Date.UTC(t.year, t.month - 1, t.day, t.hour, t.minute)
 
 /**
  * Group photos into series: same camera and captured within `gapMin` minutes of the previous shot.
- * Photos without a capture time are grouped with the batch they were loaded in.
+ * Photos without a capture time are not grouped.
  * @param {Array<{id:string, exif:object, batch:number}>} photos
  * @returns {Map<string,string>} photo id → series id
  */
@@ -20,7 +20,8 @@ export function groupSeries(photos, gapMin = 30) {
     out.set(p.id, current);
     last = t; lastModel = p.exif.model;
   }
-  for (const p of photos) if (!out.has(p.id)) out.set(p.id, `b-${p.batch}`);
+  // Without a capture time there's no evidence two photos share a scene, so each stands alone.
+  for (const p of photos) if (!out.has(p.id)) out.set(p.id, `solo-${p.id}`);
   return out;
 }
 

@@ -12,7 +12,7 @@ import { buildXmp, presetSettings } from "./xmp.js";
 import { buildChatPrompt, parseChatReply } from "./chat.js";
 import { measure, downsampleImageData } from "./auto/features.js";
 import { autoEdit } from "./auto/engine.js";
-import { detectFaces, measureFaces } from "./auto/faces.js";
+import { detectFaces, measureFaces, detectSubjects, measureBox } from "./auto/faces.js";
 import { applyFeedback, FEEDBACK_EXAMPLES } from "./auto/refine.js";
 import { groupSeries, harmonize, sharedOnly } from "./auto/series.js";
 import { lightAt } from "./auto/sun.js";
@@ -208,6 +208,17 @@ function queueFaceDetection(photo) {
       photo.faces = [];
       photo.faceError = true;
     }
+    try {
+      const subj = await detectSubjects(photo._detectCanvas);
+      photo.animals = subj.animals.map((b) => measureBox(photo.small, b));
+      photo.persons = subj.persons;
+      // A "face" inside an animal (a duck's head, an elk's face) but not inside any person is a false face.
+      const inside = (f, b) => f.cx >= b.x && f.cx <= b.x + b.w && f.cy >= b.y && f.cy <= b.y + b.h;
+      photo.faces = (photo.faces || []).filter((f) => !photo.animals.some((a) => inside(f, a)) || photo.persons.some((pb) => inside(f, pb)));
+    } catch (e) {
+      console.warn("Animal detection unavailable", e);
+      photo.animals = [];
+    }
     photo._detectCanvas = null;
     if (photo.id === state.activeId) {
       renderPeople(photo);
@@ -225,19 +236,21 @@ function renderPeople(p) {
   el.peopleRow.hidden = false;
   if (p.faces === null && !p.fromHistory) {
     el.peopleChk.checked = p.peopleOverride === true;
-    el.peopleStatus.textContent = "· looking for people…";
+    el.peopleStatus.textContent = "· looking for people and animals…";
   } else {
     const n = (p.faces || []).length;
+    const a = (p.animals || []).length;
     el.peopleChk.checked = p.peopleOverride ?? n > 0;
-    el.peopleStatus.textContent = p.faceError ? "· couldn't run face detection here. Tick this if there are people"
-      : n ? `· ${n} ${n === 1 ? "face" : "faces"} found (outlined)` : "· none found. Tick this if there are people";
+    const animalTxt = a ? ` · ${a} ${a === 1 ? "animal" : "animals"} found (dashed outline)` : "";
+    el.peopleStatus.textContent = p.faceError ? "· couldn't run detection here. Tick this if there are people"
+      : (n ? `· ${n} ${n === 1 ? "face" : "faces"} found (outlined)` : "· no faces found. Tick this if there are people") + animalTxt;
   }
-  drawFaceBoxes(p.faces || []);
+  drawFaceBoxes(p.faces || [], p.animals || []);
 }
-function drawFaceBoxes(faces) {
+function drawFaceBoxes(faces, animals = []) {
   const img = el.img;
   el.faceLayer.innerHTML = "";
-  if (!faces.length || img.hidden) return;
+  if ((!faces.length && !animals.length) || img.hidden) return;
   Object.assign(el.faceLayer.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.clientWidth}px`, height: `${img.clientHeight}px` });
   for (const f of faces) {
     const d = document.createElement("div");
@@ -245,9 +258,15 @@ function drawFaceBoxes(faces) {
     Object.assign(d.style, { left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` });
     el.faceLayer.append(d);
   }
+  for (const f of animals) {
+    const d = document.createElement("div");
+    d.className = "face-box animal-box";
+    Object.assign(d.style, { left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` });
+    el.faceLayer.append(d);
+  }
 }
-window.addEventListener("resize", () => { const p = active(); if (p) { drawFaceBoxes(p.faces || []); drawHistogram(el.histCanvas, p.hist); } });
-el.img.addEventListener("load", () => { const p = active(); if (p) drawFaceBoxes(p.faces || []); });
+window.addEventListener("resize", () => { const p = active(); if (p) { drawFaceBoxes(p.faces || [], p.animals || []); drawHistogram(el.histCanvas, p.hist); } });
+el.img.addEventListener("load", () => { const p = active(); if (p) drawFaceBoxes(p.faces || [], p.animals || []); });
 el.peopleChk.addEventListener("change", () => {
   const p = active();
   if (!p) return;
@@ -466,7 +485,7 @@ async function runBuiltIn() {
   }
   const style = el.styleSelect.value, intent = el.intent.value.trim();
   try {
-    let raws = group.map((m) => autoEdit(m.features, m.hist.stats, m.exif, style, intent, peopleInput(m)));
+    let raws = group.map((m) => autoEdit(m.features, m.hist.stats, m.exif, style, intent, peopleInput(m), { animals: m.animals || [], isRaw: m.isEmbeddedPreview !== false && !["JPEG", "PNG", "WEBP"].includes(m.format) }));
     if (group.length > 1) raws = harmonize(raws);
     const fb = state.feedback.get(fbKey(p)) || [];
     group.forEach((m, i) => {
@@ -723,7 +742,7 @@ function saveHistory(p) {
     const entry = {
       id: p.historyId, createdAt: p.createdAt, fileName: p.fileName, format: p.format, thumb: p.thumbUrl,
       exif: p.exif, hist: { lum: Array.from(p.hist.lum), r: Array.from(p.hist.r), g: Array.from(p.hist.g), b: Array.from(p.hist.b), stats: p.hist.stats },
-      features: p.features, faces: p.faces || [], peopleOverride: p.peopleOverride, isEmbeddedPreview: p.isEmbeddedPreview,
+      features: p.features, faces: p.faces || [], animals: p.animals || [], peopleOverride: p.peopleOverride, isEmbeddedPreview: p.isEmbeddedPreview,
       result: { raw: r.raw, source: r.source, style: r.style, intent: r.intent, lrVersion: r.lrVersion, cost: r.cost || null, model: r.model || null, followUps: r.followUps || [], seriesSize: r.seriesSize || 1 },
       feedback: r.source === "Built-in" ? (state.feedback.get(fbKey(p)) || []) : [],
     };
@@ -762,7 +781,7 @@ function openFromHistory(e) {
   const hist = { lum: e.hist.lum, r: e.hist.r, g: e.hist.g, b: e.hist.b, stats: e.hist.stats };
   const p = {
     id: uid(), batch: -1, fromHistory: true, historyId: e.id, createdAt: e.createdAt, fileName: e.fileName, format: e.format,
-    exif: e.exif, hist, features: e.features, faces: e.faces, peopleOverride: e.peopleOverride, isEmbeddedPreview: e.isEmbeddedPreview,
+    exif: e.exif, hist, features: e.features, faces: e.faces, animals: e.animals || [], peopleOverride: e.peopleOverride, isEmbeddedPreview: e.isEmbeddedPreview,
     previewUrl: e.thumb, thumbUrl: e.thumb, imageBase64: null, imageBlob: null,
     result: { ...e.result, rec: validateRecommendation(e.result.raw), applied: [] },
   };
