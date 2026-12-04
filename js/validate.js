@@ -143,6 +143,7 @@ export function validateRecommendation(raw) {
     if (!adj.size) continue;
     out.masks.push({
       name: s(m.name) || m.type, type: m.type, invert: !!m.invert, instructions: s(m.instructions),
+      overlay: m.overlay && typeof m.overlay === "object" ? m.overlay : null,
       adjustments: MASK_SLIDERS.filter((k) => adj.has(k)).map((k) => ({ slider: k, value: adj.get(k) })),
       why: s(m.why),
     });

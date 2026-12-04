@@ -17,6 +17,8 @@ import { applyFeedback, FEEDBACK_EXAMPLES } from "./auto/refine.js";
 import { groupSeries, harmonize, sharedOnly } from "./auto/series.js";
 import { lightAt } from "./auto/sun.js";
 import { saveEntry, listEntries, deleteEntry, clearHistory } from "./db.js";
+import { renderLook } from "./preview.js";
+import { drawOverlays } from "./overlays.js";
 
 const $ = (id) => document.getElementById(id);
 const el = Object.fromEntries([
@@ -27,6 +29,7 @@ const el = Object.fromEntries([
   "secondOpinion", "askClaudeBtn", "faceLayer", "peopleRow", "peopleChk", "peopleStatus", "seriesRow", "seriesChk", "seriesStatus",
   "filmstrip", "refineBox", "refineForm", "refineInput", "refineChips", "refineMsg", "chatRefine", "copyFollowupBtn", "chatRefineReply",
   "chatRefineApplyBtn", "historyBtn", "historyDialog", "historyList", "clearHistoryBtn",
+  "intro", "stage", "afterCanvas", "maskLayer", "divider", "lblBefore", "lblAfter", "compareBtn", "masksBtn", "ambient", "openBtn", "histZone",
 ].map((id) => [id, $(id)]));
 el.img = el.previewImg; el.intent = el.intentInput; el.error = el.errorBanner; el.out = el.recOutput; el.cost = el.costLabel;
 
@@ -116,7 +119,9 @@ el.fileInput.addEventListener("change", () => {
   appendNext = false;
   el.fileInput.value = "";
 });
-el.dropzone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.fileInput.click(); } });
+el.dropzone.addEventListener("click", (e) => { if (!state.photos.length && e.target !== el.fileInput) el.fileInput.click(); });
+el.dropzone.addEventListener("keydown", (e) => { if (!state.photos.length && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); el.fileInput.click(); } });
+el.openBtn.addEventListener("click", () => { appendNext = false; el.fileInput.click(); });
 ["dragenter", "dragover"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.add("drag"); }));
 ["dragleave", "drop"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.remove("drag"); }));
 el.dropzone.addEventListener("drop", (e) => { const f = [...(e.dataTransfer?.files || [])]; if (f.length) handleFiles(f, { append: e.shiftKey }); });
@@ -251,7 +256,6 @@ function drawFaceBoxes(faces, animals = []) {
   const img = el.img;
   el.faceLayer.innerHTML = "";
   if ((!faces.length && !animals.length) || img.hidden) return;
-  Object.assign(el.faceLayer.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.clientWidth}px`, height: `${img.clientHeight}px` });
   for (const f of faces) {
     const d = document.createElement("div");
     d.className = "face-box";
@@ -330,7 +334,12 @@ function setActive(id) {
   el.img.src = p.previewUrl;
   el.img.hidden = false;
   el.dzEmpty.hidden = true;
+  el.stage.hidden = false;
+  el.intro.hidden = true;
   el.dropzone.classList.add("has-image");
+  el.ambient.style.backgroundImage = `url("${p.thumbUrl}")`;
+  el.ambient.classList.add("photo");
+  resetStage();
   renderExif(p);
   renderHistogram(p.hist);
   el.gammaBanner.hidden = true;
@@ -665,6 +674,8 @@ function renderResult() {
   const ver = getPrefs().lrVersion;
   const sections = buildSections(r.rec, ver);
   el.out.innerHTML = sectionsToHtml(r.rec, sections);
+  animateSliders();
+  setupStageForResult(p);
   r.text = sectionsToText(r.rec, sections, headerFor(p));
   el.secondOpinion.hidden = r.source !== "Built-in";
   el.cost.title = "";
@@ -791,4 +802,116 @@ function openFromHistory(e) {
   setActive(p.id);
   // Rebuild applied-feedback labels for the chips.
   if (p.result.source === "Built-in" && e.feedback?.length) runBuiltIn();
+}
+
+
+// ---------- stage: before/after, mask overlays, slider animation ----------
+const stage = { compare: false, masks: false, split: 50, focus: null, hover: null, pinned: null };
+function resetStage() {
+  stage.compare = false; stage.masks = false; stage.focus = null; stage.hover = null; stage.pinned = null;
+  el.afterCanvas.hidden = true; el.divider.hidden = true; el.lblBefore.hidden = true; el.lblAfter.hidden = true;
+  el.compareBtn.hidden = true; el.masksBtn.hidden = true;
+  el.compareBtn.setAttribute("aria-pressed", "false"); el.masksBtn.setAttribute("aria-pressed", "false");
+  el.stage.classList.remove("comparing", "masks-on");
+  el.maskLayer.innerHTML = "";
+}
+function applyStage() {
+  const p = active();
+  el.stage.style.setProperty("--split", `${stage.split}%`);
+  const on = stage.compare && !el.afterCanvas.dataset.empty;
+  el.afterCanvas.hidden = !on; el.divider.hidden = !on; el.lblBefore.hidden = !on; el.lblAfter.hidden = !on;
+  el.stage.classList.toggle("comparing", on);
+  el.compareBtn.setAttribute("aria-pressed", String(stage.compare));
+  el.masksBtn.setAttribute("aria-pressed", String(stage.masks));
+  el.stage.classList.toggle("masks-on", stage.masks || stage.focus !== null);
+  const masks = p?.result?.rec?.masks || [];
+  if (stage.focus !== null) drawOverlays(el.maskLayer, masks, stage.focus);
+  else if (stage.masks) drawOverlays(el.maskLayer, masks, null);
+  else el.maskLayer.innerHTML = "";
+}
+let afterToken = 0;
+function setupStageForResult(p) {
+  const masks = p.result.rec.masks;
+  el.masksBtn.hidden = !masks.some((m) => m.overlay);
+  el.compareBtn.hidden = false;
+  stage.focus = null; stage.hover = null; stage.pinned = null;
+  if (!stage.compare) { stage.compare = true; stage.split = 50; }
+  el.afterCanvas.dataset.empty = "1";
+  applyStage();
+  const token = ++afterToken;
+  setTimeout(async () => {
+    try {
+      const blob = p.imageBlob || await (await fetch(p.previewUrl)).blob();
+      const bmp = await createImageBitmap(blob);
+      const scale = Math.min(1, 1100 / Math.max(bmp.width, bmp.height));
+      const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+      const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
+      const ctx = c.getContext("2d");
+      ctx.drawImage(bmp, 0, 0, w, h);
+      const after = renderLook(ctx.getImageData(0, 0, w, h), p.result.rec);
+      if (token !== afterToken || p !== active()) return;
+      el.afterCanvas.width = w; el.afterCanvas.height = h;
+      el.afterCanvas.getContext("2d").putImageData(after, 0, 0);
+      delete el.afterCanvas.dataset.empty;
+      applyStage();
+    } catch (e) { console.warn("Preview render failed", e); }
+  }, 30);
+}
+el.compareBtn.addEventListener("click", (e) => { e.stopPropagation(); stage.compare = !stage.compare; applyStage(); });
+el.masksBtn.addEventListener("click", (e) => { e.stopPropagation(); stage.masks = !stage.masks; stage.pinned = null; stage.hover = null; syncFocus(); });
+// Drag the before/after divider.
+let dragging = false;
+const setSplit = (clientX) => {
+  const r = el.stage.getBoundingClientRect();
+  stage.split = Math.max(0, Math.min(100, ((clientX - r.left) / r.width) * 100));
+  el.stage.style.setProperty("--split", `${stage.split}%`);
+};
+el.stage.addEventListener("pointerdown", (e) => {
+  if (!stage.compare || e.target.closest(".stage-tools")) return;
+  dragging = true; el.stage.setPointerCapture(e.pointerId); setSplit(e.clientX);
+});
+el.stage.addEventListener("pointermove", (e) => { if (dragging) setSplit(e.clientX); });
+el.stage.addEventListener("pointerup", () => { dragging = false; });
+el.stage.addEventListener("pointercancel", () => { dragging = false; });
+
+function animateSliders() {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const thumbs = el.out.querySelectorAll(".sl-thumb"), fills = el.out.querySelectorAll(".sl-fill");
+  const finals = [...thumbs].map((t) => t.style.left), fillFinals = [...fills].map((f) => [f.style.left, f.style.width]);
+  thumbs.forEach((t) => { t.style.transition = "none"; t.style.left = `${t.dataset.def}%`; });
+  fills.forEach((f) => { f.style.transition = "none"; f.style.left = `${f.dataset.from}%`; f.style.width = "0%"; });
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    thumbs.forEach((t, i) => { t.style.transition = ""; t.style.left = finals[i]; });
+    fills.forEach((f, i) => { f.style.transition = ""; f.style.left = fillFinals[i][0]; f.style.width = fillFinals[i][1]; });
+  }));
+}
+
+// Hover a slider → highlight the tones it affects. Hover/tap a mask → show it on the photo.
+const ZONE_NAMES = { blacks: "Blacks", shadows: "Shadows", exposure: "Midtones", highlights: "Highlights", whites: "Whites", contrast: "Whole range" };
+el.out.addEventListener("mouseover", (e) => {
+  const p = active();
+  const sl = e.target.closest(".sl[data-tone]");
+  if (p && sl) { drawHistogram(el.histCanvas, p.hist, sl.dataset.tone); el.histZone.textContent = ZONE_NAMES[sl.dataset.tone] || ""; }
+  const m = e.target.closest(".row.mask");
+  if (m && m.querySelector(".tag.see")) { stage.hover = +m.dataset.mask; syncFocus(); }
+});
+el.out.addEventListener("mouseout", (e) => {
+  const p = active();
+  if (e.target.closest(".sl[data-tone]") && !e.relatedTarget?.closest?.(".sl[data-tone]") && p) { drawHistogram(el.histCanvas, p.hist); el.histZone.textContent = ""; }
+  if (e.target.closest(".row.mask") && !e.relatedTarget?.closest?.(".row.mask")) { stage.hover = null; syncFocus(); }
+});
+el.out.addEventListener("focusin", (e) => { const m = e.target.closest(".row.mask"); if (m && m.querySelector(".tag.see")) { stage.hover = +m.dataset.mask; syncFocus(); } });
+// Tap/click pins a mask on the photo (tap again to unpin); hover previews it.
+el.out.addEventListener("click", (e) => {
+  const m = e.target.closest(".row.mask");
+  if (!m || !m.querySelector(".tag.see")) return;
+  const i = +m.dataset.mask;
+  stage.pinned = stage.pinned === i ? null : i;
+  syncFocus();
+  if (stage.pinned !== null && matchMedia("(max-width: 820px)").matches) el.stage.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
+function syncFocus() {
+  stage.focus = stage.pinned ?? stage.hover ?? null;
+  el.out.querySelectorAll(".row.mask").forEach((x) => x.classList.toggle("focus", +x.dataset.mask === stage.pinned));
+  applyStage();
 }

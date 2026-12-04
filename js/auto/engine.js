@@ -466,7 +466,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     adj.push({ slider: "Dehaze", value: overcastSky ? 12 : style === "Bright & Airy" ? 0 : 6 });
     if (overcastSky) adj.push({ slider: "Contrast", value: 10 });
     else if (f.sky.sat < 0.3 && style !== "Bright & Airy") adj.push({ slider: "Saturation", value: 8 });
-    masks.push({ name: "Sky", type: "Sky", invert: false, instructions: `Check the edge along the ridgeline and subtract any snow or rock it grabbed.${skyline ? ` If the AI mask struggles, use a Linear Gradient from the top edge down to the skyline, about ${pct(skyline)} down, instead.` : ""}`,
+    masks.push({ name: "Sky", type: "Sky", invert: false, overlay: { kind: "region", y1: skyline || 0.45 }, instructions: `Check the edge along the ridgeline and subtract any snow or rock it grabbed.${skyline ? ` If the AI mask struggles, use a Linear Gradient from the top edge down to the skyline, about ${pct(skyline)} down, instead.` : ""}`,
       adjustments: adj, why: overcastSky ? "A bright, overcast sky pulls the eye; bringing it down adds weight and cloud texture." : `The sky is the brightest area (${Math.round(f.sky.y * 100)}%); darkening it slightly balances the frame and shows cloud detail.` });
   }
   if (darkForeground) {
@@ -478,7 +478,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
       for (let i = start; i < rowsP.length; i++) if (rowsP[i].y < f.rows.mid * 0.8) { endFromTop = i / rowsP.length; break; }
     }
     const upFromBottom = clamp(1 - endFromTop, 0.2, 0.5);
-    masks.push({ name: "Foreground", type: "Linear Gradient", invert: false, instructions: `Drag from the bottom edge up to about ${pct(upFromBottom)} of the frame height (where the foreground gets dark)${hasPeople ? "; the People masks already handle the faces" : ""}.`,
+    masks.push({ name: "Foreground", type: "Linear Gradient", invert: false, overlay: { kind: "linear", x0: 0.5, y0: 1, x1: 0.5, y1: 1 - upFromBottom }, instructions: `Drag from the bottom edge up to about ${pct(upFromBottom)} of the frame height (where the foreground gets dark)${hasPeople ? "; the People masks already handle the faces" : ""}.`,
       adjustments: [{ slider: "Exposure", value: Math.round(lift * 20) / 20 }, { slider: "Shadows", value: 20 }, { slider: "Texture", value: 5 }],
       why: `The bottom third is much darker (${Math.round(f.rows.bot * 100)}% vs ${Math.round(f.rows.mid * 100)}% in the middle); lifting it locally keeps the sky untouched.` });
     issues.push("the foreground falls into shadow");
@@ -502,26 +502,26 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
         const pos = sorted.length === 2 ? (i === 0 ? "left" : "right") : i === 0 ? "left" : i === sorted.length - 1 ? "right" : "center";
         const e = liftFor(fc.luma);
         const adj = [...(e >= 0.1 ? [{ slider: "Exposure", value: e }, { slider: "Shadows", value: 10 }] : []), ...skinAdj];
-        masks.push({ name: `Person on the ${pos}`, type: "People", invert: false, instructions: instr,
+        masks.push({ name: `Person on the ${pos}`, type: "People", invert: false, overlay: personBox(fc), instructions: instr,
           adjustments: adj, why: `This face measures ${Math.round(fc.luma * 100)}% brightness vs ${Math.round(ref * 100)}% for the sunlit scene${e >= 0.1 ? "; a separate mask lets you match it to the others" : ""}. ${skinWhy}` });
       });
     } else {
       const e = faceMean !== null ? liftFor(faceMean) : wantMore ? 0.15 : 0.1;
       const adj = [...(e >= 0.1 ? [{ slider: "Exposure", value: e }, { slider: "Shadows", value: 10 }] : []), ...skinAdj];
-      masks.push({ name: faces.length > 1 ? "All people" : "Person", type: "People", invert: false, instructions: faces.length > 1 ? `${instr} Select everyone in the same mask.` : instr,
+      masks.push({ name: faces.length > 1 ? "All people" : "Person", type: "People", invert: false, overlay: faces.length ? { kind: "boxes", boxes: faces.map(personBox) } : null, instructions: faces.length > 1 ? `${instr} Select everyone in the same mask.` : instr,
         adjustments: adj, why: `${faceMean !== null ? `Faces measure ${Math.round(faceMean * 100)}% brightness vs ${Math.round(ref * 100)}% for the sunlit scene. ` : ""}${skinWhy}` });
     }
     if (faceMean !== null && faceMean < ref * 0.9) issues.push(`the faces are darker than the scene (${Math.round(faceMean * 100)}% vs ${Math.round(ref * 100)}%)`);
     if (ruddySkin) issues.push("skin tones lean red");
     if (closePortrait) {
-      masks.push({ name: "Eyes", type: "People", invert: false, instructions: "Same People mask, but tick Iris and Pupil only. Skip it if they're wearing sunglasses.",
+      masks.push({ name: "Eyes", type: "People", invert: false, overlay: { kind: "boxes", boxes: faces.map((f) => box01(f.x + f.w * 0.1, f.y + f.h * 0.25, f.w * 0.8, f.h * 0.25)) }, instructions: "Same People mask, but tick Iris and Pupil only. Skip it if they're wearing sunglasses.",
         adjustments: [{ slider: "Exposure", value: 0.15 }, { slider: "Clarity", value: 10 }, { slider: "Saturation", value: 10 }],
         why: "A little light and crispness in the eyes is what makes a portrait feel sharp." });
-      masks.push({ name: "Background", type: "Background", invert: false, instructions: "",
+      masks.push({ name: "Background", type: "Background", invert: false, overlay: { kind: "boxes", invert: true, boxes: faces.map(personBox) }, instructions: "",
         adjustments: [{ slider: "Exposure", value: -0.1 }, { slider: "Texture", value: -10 }],
         why: "Quieting the background keeps attention on the faces." });
     } else if (faceMean !== null && faceMean < ref * 0.8) {
-      masks.push({ name: "Shaded eyes", type: "Brush", invert: false, instructions: "Brush lightly over eyes shaded by hat brims (skip sunglasses), Feather 100, Flow 50.",
+      masks.push({ name: "Shaded eyes", type: "Brush", invert: false, overlay: { kind: "boxes", boxes: faces.map((f) => box01(f.x, f.y + f.h * 0.15, f.w, f.h * 0.4)) }, instructions: "Brush lightly over eyes shaded by hat brims (skip sunglasses), Feather 100, Flow 50.",
         adjustments: [{ slider: "Exposure", value: 0.2 }, { slider: "Shadows", value: 15 }],
         why: "Hats put the eyes in deep shade; a soft local lift opens them up without flattening the face." });
     }
@@ -540,17 +540,17 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     adj.push({ slider: "Texture", value: strong ? 15 : 10 }, { slider: "Clarity", value: 5 });
     if (strong) adj.push({ slider: "Saturation", value: 5 });
     const pos = animal ? ` at the ${where(animal.cx, animal.cy)}` : "";
-    masks.push({ name: animal?.kind === "bird" ? "Bird" : "Subject", type: "Subject", invert: false,
+    masks.push({ name: animal?.kind === "bird" ? "Bird" : "Subject", type: "Subject", invert: false, overlay: animal ? box01(animal.x, animal.y, animal.w, animal.h) : null,
       instructions: `Lightroom's Subject mask should pick out the ${animal?.kind || "animal"}${pos}; add with Brush if it misses antlers, horns or ears.`,
       adjustments: adj,
       why: `${animal ? `${cap(animal.kind === "bird" ? "a bird" : "an animal")} was detected${pos}. ` : isTele ? `Shot at ${focal35}mm, likely wildlife. ` : ""}A little light and detail on the subject draws the eye${strong ? ", as you asked" : ""}.${liftWhy}` });
     if (!animal || animal.area > 0.22) {
-      masks.push({ name: "Background", type: "Background", invert: false, instructions: "",
+      masks.push({ name: "Background", type: "Background", invert: false, overlay: animal ? { kind: "boxes", invert: true, boxes: [box01(animal.x, animal.y, animal.w, animal.h)] } : null, instructions: "",
         adjustments: [{ slider: "Exposure", value: strong ? -0.15 : -0.1 }, { slider: "Texture", value: -8 }, { slider: "Saturation", value: -5 }],
         why: "Quieting the background slightly increases subject separation without an obvious vignette." });
     } else {
       // Smaller animal in its habitat: a soft spotlight keeps the setting intact.
-      masks.push({ name: `Around the ${animal.kind}`, type: "Radial Gradient", invert: true,
+      masks.push({ name: `Around the ${animal.kind}`, type: "Radial Gradient", invert: true, overlay: { kind: "radial", cx: animal.cx, cy: animal.cy, rx: clamp(animal.w, 0.1, 0.4), ry: clamp(animal.h * 0.8, 0.12, 0.45), invert: true },
         instructions: `Draw an oval around the ${animal.kind} (centered ${where(animal.cx, animal.cy)}, about ${Math.round(clamp(animal.w * 2, 0.2, 0.8) * 100)}% of the frame wide), Feather 100, then tick Invert.`,
         adjustments: [{ slider: "Exposure", value: strong ? -0.25 : -0.15 }, { slider: "Saturation", value: -5 }],
         why: "A soft, invisible spotlight: the habitat stays, but the eye goes to the animal first." });
@@ -568,7 +568,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   if (!skyPresent && f.rows.top - f.rows.mid > 0.2) {
     let end = 0.33;
     for (let i = 0; i < rowsP.length; i++) if (rowsP[i].y < f.rows.mid + 0.1) { end = i / rowsP.length; break; }
-    geo.push({ pri: 2, m: { name: "Bright top", type: "Linear Gradient", invert: false, instructions: `Drag from the top edge down to about ${pct(clamp(end, 0.15, 0.5))} of the frame.`,
+    geo.push({ pri: 2, m: { name: "Bright top", type: "Linear Gradient", invert: false, overlay: { kind: "linear", x0: 0.5, y0: 0, x1: 0.5, y1: clamp(end, 0.15, 0.5) }, instructions: `Drag from the top edge down to about ${pct(clamp(end, 0.15, 0.5))} of the frame.`,
       adjustments: [{ slider: "Exposure", value: -0.3 }, { slider: "Highlights", value: -20 }, { slider: "Dehaze", value: 8 }],
       why: `The top of the frame is much brighter than the middle (${pct(f.rows.top)} vs ${pct(f.rows.mid)}) and pulls the eye out of the picture.` } });
   }
@@ -579,7 +579,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     const L = avg(0, 6), R = avg(cols.length - 6, cols.length);
     if (L !== null && R !== null && Math.abs(L - R) > 0.12 && !silhouette) {
       const side = L > R ? "left" : "right";
-      geo.push({ pri: 2, m: { name: `Bright ${side} side`, type: "Linear Gradient", invert: false, instructions: `Drag from the ${side} edge toward the center, ending about a third of the way across.`,
+      geo.push({ pri: 2, m: { name: `Bright ${side} side`, type: "Linear Gradient", invert: false, overlay: side === "left" ? { kind: "linear", x0: 0, y0: 0.5, x1: 0.33, y1: 0.5 } : { kind: "linear", x0: 1, y0: 0.5, x1: 0.67, y1: 0.5 }, instructions: `Drag from the ${side} edge toward the center, ending about a third of the way across.`,
         adjustments: [{ slider: "Exposure", value: -Math.round(clamp(Math.abs(L - R) * 1.5, 0.15, 0.5) * 20) / 20 }, { slider: "Highlights", value: -15 }],
         why: `The ${side} side is noticeably brighter (${pct(Math.max(L, R))} vs ${pct(Math.min(L, R))}); evening it out keeps the eye in the frame.` } });
     }
@@ -588,7 +588,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   if (grid.length && (golden || style === "Film" || style === "Bright & Airy" || intent.has("warmer"))) {
     const sun = grid.filter((c) => c.cy < 0.6 && c.warm > 0.08 && c.y > 0.6).sort((a, b) => b.y - a.y)[0];
     if (sun) {
-      geo.push({ pri: 3, m: { name: "Warm glow", type: "Radial Gradient", invert: false, instructions: `Draw a large oval centered on the ${where(sun.cx, sun.cy)} (the brightest warm area), Feather 100, covering about a quarter of the frame.`,
+      geo.push({ pri: 3, m: { name: "Warm glow", type: "Radial Gradient", invert: false, overlay: { kind: "radial", cx: sun.cx, cy: sun.cy, rx: 0.28, ry: 0.22 }, instructions: `Draw a large oval centered on the ${where(sun.cx, sun.cy)} (the brightest warm area), Feather 100, covering about a quarter of the frame.`,
         adjustments: [{ slider: "Temp", value: 12 }, { slider: "Exposure", value: 0.1 }, { slider: "Highlights", value: -10 }],
         why: "Echoes the direction of the light so the warmth feels like it comes from the sun, not a filter." } });
     }
@@ -598,7 +598,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     const x0 = Math.min(...faces.map((x) => x.x)), x1 = Math.max(...faces.map((x) => x.x + x.w));
     const y0 = Math.min(...faces.map((x) => x.y));
     const cx = (x0 + x1) / 2, cy = Math.min(0.85, y0 + (1 - y0) * 0.35);
-    geo.push({ pri: 2, m: { name: "Around the people", type: "Radial Gradient", invert: true, instructions: `Draw an oval around the ${faces.length > 1 ? "group" : "person"} (centered ${where(cx, cy)}, about ${pct(clamp((x1 - x0) * 2.2, 0.25, 0.8))} of the frame wide, heads to waist), Feather 100, then tick Invert so it affects everything outside.`,
+    geo.push({ pri: 2, m: { name: "Around the people", type: "Radial Gradient", invert: true, overlay: { kind: "radial", cx, cy, rx: clamp((x1 - x0) * 1.1, 0.13, 0.4), ry: 0.35, invert: true }, instructions: `Draw an oval around the ${faces.length > 1 ? "group" : "person"} (centered ${where(cx, cy)}, about ${pct(clamp((x1 - x0) * 2.2, 0.25, 0.8))} of the frame wide, heads to waist), Feather 100, then tick Invert so it affects everything outside.`,
       adjustments: [{ slider: "Exposure", value: -0.15 }, { slider: "Saturation", value: -5 }],
       why: "A soft, invisible spotlight: the surroundings drop slightly so the eye goes to the people first." } });
   }
@@ -609,7 +609,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     const centerY = [at(2, 1), at(3, 1), at(2, 2), at(3, 2)].reduce((a, c) => a + c.y, 0) / 4;
     const cornerY = corners.reduce((a, c) => a + c.y, 0) / corners.length;
     if (corners.length >= 2 && cornerY - centerY > 0.08 && !faces.length && !silhouette && !wildlife) {
-      geo.push({ pri: 3, m: { name: "Edges", type: "Radial Gradient", invert: true, instructions: "Draw an oval covering most of the frame, Feather 100, and tick Invert so only the edges and corners change.",
+      geo.push({ pri: 3, m: { name: "Edges", type: "Radial Gradient", invert: true, overlay: { kind: "radial", cx: 0.5, cy: 0.5, rx: 0.5, ry: 0.5, invert: true }, instructions: "Draw an oval covering most of the frame, Feather 100, and tick Invert so only the edges and corners change.",
         adjustments: [{ slider: "Exposure", value: -0.2 }, { slider: "Highlights", value: -10 }],
         why: `The ${skyPresent ? "lower corners" : "corners"} are brighter than the center (${pct(cornerY)} vs ${pct(centerY)}); a shaped vignette keeps attention in the middle more naturally than the Effects vignette.` } });
     }
@@ -620,7 +620,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
       const med = ground[Math.floor(ground.length / 2)] || 0;
       const best = inner.sort((a, b) => b.lc - a.lc)[0];
       if (best && med && best.lc > med * 1.4) {
-        geo.push({ pri: 4, m: { name: "Point of interest", type: "Radial Gradient", invert: false, instructions: `Draw an oval over the ${where(best.cx, best.cy)} (the most detailed area in the scene), about a third of the frame wide, Feather 100. Move it onto your actual subject if that's somewhere else.`,
+        geo.push({ pri: 4, m: { name: "Point of interest", type: "Radial Gradient", invert: false, overlay: { kind: "radial", cx: best.cx, cy: best.cy, rx: 0.17, ry: 0.17 }, instructions: `Draw an oval over the ${where(best.cx, best.cy)} (the most detailed area in the scene), about a third of the frame wide, Feather 100. Move it onto your actual subject if that's somewhere else.`,
           adjustments: [{ slider: "Exposure", value: 0.1 }, { slider: "Texture", value: 5 }, { slider: "Clarity", value: 5 }],
           why: "A gentle lift on the main area of detail guides the eye there first. Viewers look at the brightest, most detailed part of a picture." } });
       }
@@ -721,6 +721,9 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
 }
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+// Approximate on-photo shapes for masks (drawn as overlays and used by the before/after preview).
+const box01 = (x, y, w, h) => { const x0 = clamp(x, 0, 1), y0 = clamp(y, 0, 1); return { kind: "box", x: x0, y: y0, w: clamp(x + w, 0, 1) - x0, h: clamp(y + h, 0, 1) - y0 }; };
+const personBox = (f) => box01(f.x - f.w * 0.9, f.y - f.h * 0.3, f.w * 2.8, f.h * 5.5);
 const pct = (v) => `${Math.round(v * 100)}%`;
 /** "upper-left", "center", "lower-right"… for a point in 0..1 coordinates. */
 function where(cx, cy) {

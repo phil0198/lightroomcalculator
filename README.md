@@ -31,6 +31,14 @@ a7 III specifics:
 - If you shot **S-Log2/S-Log3, HLG or Cine**, the UI flags it and Claude is told the preview is flat by design, so it won't over-correct contrast and saturation.
 - **Lens** comes from the LensModel tag, so Sigma, Tamron and Samyang E-mount lenses show correctly. Manual lenses show as "Unknown or manual lens".
 
+## The interface
+
+- **Lightroom-style panels and sliders:** every recommended value is drawn as a slider with the default marked and the change highlighted; panels collapse like Lightroom's Edit panel.
+- **Before / After:** drag the divider on the photo to compare. The "after" is an approximate simulation of the recommended look in your browser (exposure, tone, white balance, color, Color Mixer, grading, masks with shapes, vignette). It shows direction and balance, not Lightroom's exact rendering.
+- **Masks on the photo:** hover (or tap) a mask card to see where it goes; the **Masks** button shows them all.
+- **Histogram hints:** hover a Light slider to see which tones it moves.
+- The background takes on the colors of the photo you're working on.
+
 ## What the built-in engine covers
 
 Profile, lens corrections, Exposure/Contrast/Highlights/Shadows/Whites/Blacks, white balance (as a shift from As Shot), Vibrance/Saturation, Texture/Clarity/Dehaze, tone curve, **Color Mixer per color** (sky hue/saturation/brightness, natural greens and yellows, fur and rock tones, stray purple/magenta), **Color Grading** (style-based splits adapted to the scene's light), masks placed from where light and detail sit in the frame (Sky with a skyline-height gradient fallback; Linear Gradients for dark foregrounds, a bright top or a bright side; Radial Gradients for warm sun glow, a soft spotlight around people, shaped edge darkening and a point of interest; Subject + Background for telephoto wildlife; Luminance Range for blue snow), Detail by ISO, and vignette/grain.
@@ -117,6 +125,8 @@ js/schema.js     JSON schema + Lightroom slider ranges
 js/validate.js   clamp/round/drop no-op values
 js/render.js     ordered sections → HTML and copy text
 js/xmp.js        crs: preset writer
+js/preview.js    approximate before/after rendering
+js/overlays.js   mask shapes drawn over the photo
 js/auto/features.js  per-band color, neutrals, sky/snow/haze/foreground measurements
 js/auto/engine.js    built-in rules → Lightroom settings with reasons
 js/auto/faces.js     local face detection + per-face brightness/skin color

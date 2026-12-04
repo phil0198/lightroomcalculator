@@ -76,7 +76,10 @@ export function compactHistogram(lum, bins = 32) {
  * Draws a Lightroom-style histogram: R, G, B channels blended additively plus a luminance outline.
  * Channel colors are fixed by convention (they ARE the channels), not a categorical palette.
  */
-export function drawHistogram(canvas, hist) {
+const TONE_RANGES = { blacks: [0, 28], shadows: [20, 100], exposure: [70, 185], contrast: [0, 255], highlights: [150, 235], whites: [215, 255] };
+
+/** @param {string|null} tone highlight the range a slider affects (blacks, shadows, exposure, highlights, whites) */
+export function drawHistogram(canvas, hist, tone = null) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 320, h = canvas.clientHeight || 110;
   canvas.width = Math.round(w * dpr);
@@ -96,6 +99,13 @@ export function drawHistogram(canvas, hist) {
   ctx.lineWidth = 1;
   for (const q of [64, 128, 192]) { ctx.beginPath(); ctx.moveTo(x(q) + 0.5, 0); ctx.lineTo(x(q) + 0.5, h); ctx.stroke(); }
 
+  if (tone && TONE_RANGES[tone]) {
+    const [a, b] = TONE_RANGES[tone];
+    ctx.fillStyle = "rgba(74,158,255,.16)";
+    ctx.fillRect(x(a), 0, x(b) - x(a), h);
+    ctx.strokeStyle = "rgba(74,158,255,.6)";
+    ctx.beginPath(); ctx.moveTo(x(a) + 0.5, 0); ctx.lineTo(x(a) + 0.5, h); ctx.moveTo(x(b) - 0.5, 0); ctx.lineTo(x(b) - 0.5, h); ctx.stroke();
+  }
   ctx.globalCompositeOperation = "lighter";
   for (const [arr, color] of [[hist.r, "rgba(230,70,70,0.75)"], [hist.g, "rgba(70,200,90,0.75)"], [hist.b, "rgba(80,120,240,0.75)"]]) {
     ctx.fillStyle = color;
