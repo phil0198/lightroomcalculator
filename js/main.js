@@ -9,6 +9,7 @@ import { analyzePhoto, AnalysisError } from "./api.js";
 import { validateRecommendation } from "./validate.js";
 import { buildSections, sectionsToHtml, sectionsToText } from "./render.js";
 import { buildXmp, presetSettings } from "./xmp.js";
+import { buildChatPrompt, parseChatReply } from "./chat.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -19,7 +20,9 @@ const el = {
   copyBtn: $("copyBtn"), xmpBtn: $("xmpBtn"), cost: $("costLabel"), xmpNote: $("xmpNote"), out: $("recOutput"),
   settingsBtn: $("settingsBtn"), dialog: $("settingsDialog"), apiKeyInput: $("apiKeyInput"),
   lrVersionSelect: $("lrVersionSelect"), defaultStyleSelect: $("defaultStyleSelect"), clearKeyBtn: $("clearKeyBtn"),
-  badge: $("lrVersionBadge"),
+  badge: $("lrVersionBadge"), modeSelect: $("modeSelect"), apiKeyRow: $("apiKeyRow"),
+  manual: $("manual"), copyImgBtn: $("copyImgBtn"), dlImgBtn: $("dlImgBtn"), copyPromptBtn: $("copyPromptBtn"),
+  replyInput: $("replyInput"), parseReplyBtn: $("parseReplyBtn"),
 };
 
 /** Current photo + last analysis. */
@@ -33,6 +36,7 @@ function refreshPrefsUI() {
   const p = getPrefs();
   fillStyles(el.styleSelect, el.styleSelect.value || p.style);
   el.badge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
+  el.analyzeBtn.textContent = p.mode === "api" ? "Analyze" : "Analyze (free)";
 }
 fillStyles(el.styleSelect, getPrefs().style);
 refreshPrefsUI();
@@ -42,14 +46,17 @@ function openSettings() {
   const p = getPrefs();
   el.apiKeyInput.value = getApiKey();
   el.lrVersionSelect.value = p.lrVersion;
+  el.modeSelect.value = p.mode;
+  el.apiKeyRow.hidden = p.mode !== "api";
   fillStyles(el.defaultStyleSelect, p.style);
   el.dialog.showModal();
 }
+el.modeSelect.addEventListener("change", () => { el.apiKeyRow.hidden = el.modeSelect.value !== "api"; });
 el.dialog.addEventListener("close", () => {
   if (el.dialog.returnValue !== "save") return;
   setApiKey(el.apiKeyInput.value);
   const before = getPrefs();
-  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value });
+  setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, mode: el.modeSelect.value });
   if (before.style !== el.defaultStyleSelect.value) el.styleSelect.value = el.defaultStyleSelect.value;
   refreshPrefsUI();
   // Re-render existing results with the other version's panel names.
@@ -57,7 +64,6 @@ el.dialog.addEventListener("close", () => {
   hideError();
 });
 el.clearKeyBtn.addEventListener("click", () => { el.apiKeyInput.value = ""; setApiKey(""); });
-if (!getApiKey()) setTimeout(() => showError("Add your Anthropic API key in Settings (gear icon) to run analyses.", { action: "Open settings", onAction: openSettings }), 0);
 
 // ---------- progress / errors ----------
 function setSteps(labels) {
@@ -109,6 +115,8 @@ async function handleFile(file) {
   state.abort?.abort();
   hideError();
   el.results.hidden = true;
+  el.manual.hidden = true;
+  el.replyInput.value = "";
   el.gammaBanner.hidden = true;
   state.result = null;
   state.photo = null;
@@ -138,7 +146,7 @@ async function handleFile(file) {
 
     const gammaWarning = gammaWarningText(exif, hist.stats);
     state.photo = {
-      fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning,
+      fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning, sendCanvas,
       sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
       isEmbeddedPreview: ex.isEmbeddedPreview,
     };
@@ -199,8 +207,23 @@ window.addEventListener("resize", () => { if (state.photo) drawHistogram(el.hist
 // ---------- analysis ----------
 el.analyzeBtn.addEventListener("click", runAnalysis);
 
+function buildRequestText(style, intent) {
+  const p = state.photo;
+  return buildUserText({
+    exif: exifForApi(p.exif),
+    stats: { ...p.hist.stats, pixels: undefined },
+    histogram32: compactHistogram(p.hist.lum),
+    style, intent,
+    gammaWarning: p.gammaWarning,
+    previewInfo: p.isEmbeddedPreview
+      ? `the camera's embedded JPEG preview from a ${p.format} RAW file, ${p.previewSize}, sent at ${p.sentSize}`
+      : `a ${p.format} file (not a RAW), sent at ${p.sentSize}. Treat RAW-specific headroom advice accordingly`,
+  });
+}
+
 async function runAnalysis() {
   if (!state.photo || state.busy) return;
+  if (getPrefs().mode !== "api") { showManual(); return; }
   const apiKey = getApiKey();
   if (!apiKey) { showError("Add your Anthropic API key in Settings first.", { action: "Open settings", onAction: openSettings }); return; }
   hideError();
@@ -216,18 +239,7 @@ async function runAnalysis() {
   state.abort = controller;
   try {
     step(0, "active");
-    const apiExif = exifForApi(p.exif);
-    const { stats } = p.hist;
-    const userText = buildUserText({
-      exif: apiExif,
-      stats: { ...stats, pixels: undefined },
-      histogram32: compactHistogram(p.hist.lum),
-      style, intent,
-      gammaWarning: p.gammaWarning,
-      previewInfo: p.isEmbeddedPreview
-        ? `the camera's embedded JPEG preview from a ${p.format} RAW file, ${p.previewSize}, sent at ${p.sentSize}`
-        : `a ${p.format} file (not a RAW), sent at ${p.sentSize}. Treat RAW-specific headroom advice accordingly`,
-    });
+    const userText = buildRequestText(style, intent);
     step(1, "active");
     const res = await analyzePhoto({
       apiKey, system: buildSystemPrompt(prefs.lrVersion), userText, imageBase64: p.imageBase64, signal: controller.signal,
@@ -250,9 +262,64 @@ async function runAnalysis() {
   } finally {
     state.busy = false;
     el.analyzeBtn.disabled = !state.photo;
-    el.analyzeBtn.textContent = "Analyze";
+    refreshPrefsUI();
   }
 }
+
+// ---------- free mode: copy/paste with Claude.ai ----------
+function showManual() {
+  hideError();
+  el.results.hidden = true;
+  el.manual.hidden = false;
+  el.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+el.copyPromptBtn.addEventListener("click", async () => {
+  if (!state.photo) return;
+  const prefs = getPrefs();
+  state.pending = { style: el.styleSelect.value, intent: el.intent.value.trim(), lrVersion: prefs.lrVersion };
+  const prompt = buildChatPrompt(prefs.lrVersion, buildRequestText(state.pending.style, state.pending.intent));
+  await copyText(prompt);
+  flash(el.copyPromptBtn, "Copied ✓");
+});
+
+el.copyImgBtn.addEventListener("click", async () => {
+  if (!state.photo) return;
+  try {
+    // Pass a promise so the write starts inside the click (required by Safari and Chrome).
+    const blob = new Promise((r) => state.photo.sendCanvas.toBlob(r, "image/png"));
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    flash(el.copyImgBtn, "Copied ✓");
+  } catch {
+    showError("This browser can't copy images. Use \"Download photo\" and attach it in Claude.ai instead.");
+  }
+});
+
+el.dlImgBtn.addEventListener("click", () => {
+  if (!state.photo) return;
+  const a = Object.assign(document.createElement("a"), { href: state.previewUrl, download: `${state.photo.fileName.replace(/\.[^.]+$/, "")}_preview.jpg` });
+  document.body.append(a); a.click(); a.remove();
+  flash(el.dlImgBtn, "Downloaded ✓");
+});
+
+el.parseReplyBtn.addEventListener("click", () => {
+  if (!state.photo) return;
+  hideError();
+  try {
+    const raw = parseChatReply(el.replyInput.value);
+    const rec = validateRecommendation(raw);
+    if (!rec.diagnosis && !rec.light.length && !rec.color.length && !rec.masks.length) {
+      throw new Error("That reply didn't contain any recommendations. Check you pasted Claude's answer to the instructions.");
+    }
+    const pend = state.pending || { style: el.styleSelect.value, intent: el.intent.value.trim() };
+    state.result = { rec, raw, cost: null, source: "Claude.ai", style: pend.style, intent: pend.intent, lrVersion: getPrefs().lrVersion };
+    renderResult();
+    el.manual.hidden = true;
+    el.results.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    showError(e.message);
+  }
+});
 
 function headerFor() {
   const p = state.photo, e = p.exif, r = state.result;
@@ -269,7 +336,10 @@ function renderResult() {
   const sections = buildSections(r.rec, ver);
   el.out.innerHTML = sectionsToHtml(r.rec, sections);
   r.text = sectionsToText(r.rec, sections, headerFor());
-  if (r.cost) {
+  if (r.source === "Claude.ai") {
+    el.cost.textContent = "Free · via your Claude.ai account";
+    el.cost.title = "";
+  } else if (r.cost) {
     el.cost.textContent = `≈ $${r.cost.usd.toFixed(3)} · ${r.cost.inputTokens.toLocaleString()} in / ${r.cost.outputTokens.toLocaleString()} out tokens${r.fallbackUsed ? ` · answered by fallback model ${r.model}` : ""}`;
     el.cost.title = "Estimated from the token counts the API returned, at list prices. Thinking tokens are billed as output.";
   }
@@ -279,15 +349,18 @@ function renderResult() {
 }
 
 // ---------- copy / download ----------
-el.copyBtn.addEventListener("click", async () => {
-  const text = state.result?.text;
-  if (!text) return;
+async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
     const ta = Object.assign(document.createElement("textarea"), { value: text });
     document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
   }
+}
+el.copyBtn.addEventListener("click", async () => {
+  const text = state.result?.text;
+  if (!text) return;
+  await copyText(text);
   flash(el.copyBtn, "Copied ✓");
 });
 

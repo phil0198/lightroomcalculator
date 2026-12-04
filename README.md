@@ -10,10 +10,12 @@ It was built and tuned for the **Sony a7 III** (ILCE-7M3) shooting Colorado alpi
 
 1. Drop or pick a file. On a phone, "choose file" lets you pick from Files or the photo library.
 2. In your browser, the app pulls the camera's **embedded JPEG preview** out of the RAW (1616×1080 on the a7 III), reads camera, lens and exposure settings, and computes the histogram, clipping and average brightness.
-3. It sends the preview (resized to 1568px long edge), those settings and the histogram numbers to the Claude API.
+3. It packages the preview (resized to 1568px long edge), those settings and the histogram numbers for Claude:
+   - **Free (default):** you copy the photo and the instructions into a [Claude.ai](https://claude.ai) chat, then paste Claude's reply back. This uses your normal Claude.ai plan, so there's no extra cost.
+   - **Automatic (optional):** with an Anthropic API key, the site calls the Claude API itself in one click (paid per use).
 4. You get the edits in the order to work through them in Lightroom, plus **Copy as text** and **Download .xmp preset**.
 
-The original RAW is read in memory only. It is never uploaded or stored. **GPS and all location data are never read or sent**; only camera, lens and exposure settings go to the API.
+The original RAW is read in memory only. It is never uploaded or stored. **GPS and all location data are never read or sent**; only camera, lens and exposure settings go to Claude.
 
 ## Supported formats
 
@@ -28,15 +30,26 @@ a7 III specifics:
 - If you shot **S-Log2/S-Log3, HLG or Cine**, the UI flags it and Claude is told the preview is flat by design, so it won't over-correct contrast and saturation.
 - **Lens** comes from the LensModel tag, so Sigma, Tamron and Samyang E-mount lenses show correctly. Manual lenses show as "Unknown or manual lens".
 
-## Add your API key
+## Free mode (no API key)
+
+1. Drop a photo and click **Analyze (free)**.
+2. **Copy photo** and paste it into a new chat on Claude.ai. On a phone, use **Download photo** and attach it with **+**.
+3. **Copy instructions**, paste them into the same message, and send. Picking the most capable model in Claude.ai gives the best results.
+4. Copy Claude's whole reply (the copy icon under the answer), paste it into the box and click **Show my edits**.
+
+You get the same formatted list, Copy as text and .xmp preset as in automatic mode.
+
+## Optional: automatic mode with an API key
+
+API use is billed per use and is separate from a Claude.ai subscription.
 
 1. Create an API key at [console.anthropic.com](https://console.anthropic.com/) → API Keys (it starts with `sk-ant-`).
-2. Open the site, click the **gear icon** → paste the key → **Save**.
+2. Open the site, click the **gear icon**, set **How to analyze** to *Automatic*, paste the key and click **Save**.
 3. In the same dialog, choose **Lightroom** (cloud) or **Lightroom Classic** so the panel names match your app.
 
 > **The key lives in your browser's localStorage** and is sent directly from your browser to `api.anthropic.com`. That's fine for a personal tool, but anyone using the same browser profile could read it. Don't use the site on a shared computer, and "Remove key" in Settings clears it. The key is never committed to this repo.
 
-Each analysis shows its approximate cost (usually a few US cents with Claude Opus 5.5). The model is set in one place: `MODEL` in [`js/config.js`](js/config.js).
+In automatic mode each analysis shows its approximate cost (usually a few US cents with Claude Opus 5.5). The model is set in one place: `MODEL` in [`js/config.js`](js/config.js).
 
 ## Import the .xmp preset
 

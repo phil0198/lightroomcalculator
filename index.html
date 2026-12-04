@@ -55,6 +55,30 @@
     <ol class="progress" id="progress" hidden></ol>
     <div class="banner error" id="errorBanner" role="alert" hidden></div>
 
+    <div class="manual" id="manual" hidden>
+      <h3>Free analysis with Claude.ai</h3>
+      <ol>
+        <li>
+          <p><strong>Copy the photo</strong> and paste it into a new chat on Claude.ai. On a phone, download it instead and attach it with the <b>+</b> button.</p>
+          <div class="row">
+            <button id="copyImgBtn">Copy photo</button>
+            <button id="dlImgBtn">Download photo</button>
+            <a class="btn" href="https://claude.ai/new" target="_blank" rel="noopener">Open Claude.ai ↗</a>
+          </div>
+        </li>
+        <li>
+          <p><strong>Copy the instructions</strong> and paste them into the same message, then send it.</p>
+          <div class="row"><button id="copyPromptBtn" class="primary">Copy instructions</button></div>
+        </li>
+        <li>
+          <p><strong>Copy Claude's whole reply</strong> (the copy icon under its answer) and paste it here.</p>
+          <textarea id="replyInput" rows="5" placeholder="Paste Claude's reply here…" spellcheck="false"></textarea>
+          <div class="row"><button id="parseReplyBtn" class="primary">Show my edits</button></div>
+        </li>
+      </ol>
+      <p class="hint">Uses your Claude.ai plan's normal usage, so there's no extra cost. Only the resized photo and camera/lens/exposure settings are in what you paste; no location data.</p>
+    </div>
+
     <div id="results" hidden>
       <div class="result-actions">
         <button id="copyBtn">Copy as text</button>
@@ -70,10 +94,18 @@
 <dialog id="settingsDialog">
   <form method="dialog" id="settingsForm">
     <h2>Settings</h2>
-    <label>Anthropic API key
-      <input type="password" id="apiKeyInput" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+    <label>How to analyze
+      <select id="modeSelect">
+        <option value="free">Free: copy &amp; paste with your Claude.ai account</option>
+        <option value="api">Automatic: Anthropic API key (paid per use)</option>
+      </select>
     </label>
-    <p class="hint">Stored only in this browser's localStorage and sent only to api.anthropic.com. Don't use this site on a shared computer.</p>
+    <div id="apiKeyRow">
+      <label>Anthropic API key
+        <input type="password" id="apiKeyInput" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+      </label>
+      <p class="hint">Stored only in this browser's localStorage and sent only to api.anthropic.com. API use is billed separately from a Claude.ai subscription. Don't use this site on a shared computer.</p>
+    </div>
     <label>Lightroom version
       <select id="lrVersionSelect">
         <option value="cloud">Lightroom (cloud / Creative Cloud app)</option>

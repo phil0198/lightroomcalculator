@@ -1,11 +1,23 @@
 // Clamp, round and prune Claude's output so only real, in-range changes remain.
 import { RANGES, PROFILES, ASPECTS, MIXER_COLORS, MASK_TYPES, MASK_SLIDERS } from "./schema.js";
 
-const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+// Chat replies sometimes send numbers as strings ("+0.35", "5400K"); accept those.
+const toNum = (v) => (typeof v === "string" && v.trim() !== "" ? parseFloat(v.replace(/[^\d.+\-eE]/g, "")) : v);
+const isNum = (v) => typeof toNum(v) === "number" && Number.isFinite(toNum(v));
+const needed = (o, hasContent) => (o && typeof o.needed === "boolean" ? o.needed : !!hasContent);
+/** Accept [{slider,value,why}] or {"Exposure": 0.3} / {"Exposure": {value, why}}. */
+function asSliderList(x) {
+  if (Array.isArray(x)) return x;
+  if (x && typeof x === "object") {
+    return Object.entries(x).map(([k, v]) => (v && typeof v === "object" ? { slider: k, ...v } : { slider: k, value: v }));
+  }
+  return [];
+}
 const s = (v) => (typeof v === "string" ? v.trim() : "");
 
 export function clamp(v, r) {
   if (!isNum(v)) return r.def ?? 0;
+  v = toNum(v);
   const c = Math.min(r.max, Math.max(r.min, v));
   const stepped = Math.round(c / r.step) * r.step;
   const decimals = r.step < 1 ? String(r.step).split(".")[1].length : 0;
@@ -14,12 +26,13 @@ export function clamp(v, r) {
 
 function sliders(list, ranges) {
   const out = new Map();
-  for (const item of Array.isArray(list) ? list : []) {
-    const r = ranges[item?.slider];
+  for (const item of asSliderList(list)) {
+    const key = Object.keys(ranges).find((k) => k.toLowerCase() === String(item?.slider || "").toLowerCase().replace(/^temperature$/, "temp"));
+    const r = ranges[key];
     if (!r) continue;
     const value = clamp(item.value, r);
     if (r.def !== null && r.def !== undefined && value === r.def) continue;
-    out.set(item.slider, { slider: item.slider, value, why: s(item.why) });
+    out.set(key, { slider: key, value, why: s(item.why) });
   }
   // Keep Lightroom's panel order.
   return Object.keys(ranges).filter((k) => out.has(k)).map((k) => out.get(k));
@@ -50,7 +63,7 @@ export function validateRecommendation(raw) {
 
   const angle = clamp(r.crop?.angle, RANGES.cropAngle);
   const aspect = ASPECTS.includes(r.crop?.aspectRatio) ? r.crop.aspectRatio : "Original (3:2)";
-  out.crop = r.crop?.needed || angle !== 0
+  out.crop = needed(r.crop, s(r.crop?.instructions)) || angle !== 0
     ? { aspectRatio: aspect, angle, instructions: s(r.crop?.instructions), why: s(r.crop?.why) }
     : null;
 
@@ -61,11 +74,11 @@ export function validateRecommendation(raw) {
   // Tone curve
   const tc = r.toneCurve;
   out.toneCurve = null;
-  if (tc?.needed) {
+  if (needed(tc, tc && (tc.parametric?.length || tc.points?.length))) {
     if (tc.mode === "point") {
       let pts = (Array.isArray(tc.points) ? tc.points : [])
         .filter((p) => isNum(p?.input) && isNum(p?.output))
-        .map((p) => ({ input: Math.round(Math.min(255, Math.max(0, p.input))), output: Math.round(Math.min(255, Math.max(0, p.output))) }))
+        .map((p) => ({ input: Math.round(Math.min(255, Math.max(0, toNum(p.input)))), output: Math.round(Math.min(255, Math.max(0, toNum(p.output)))) }))
         .sort((a, b) => a.input - b.input)
         .filter((p, i, a) => i === 0 || p.input !== a[i - 1].input);
       if (!pts.length || pts[0].input !== 0) pts.unshift({ input: 0, output: 0 });
@@ -96,7 +109,7 @@ export function validateRecommendation(raw) {
   // Color grading
   out.colorGrading = null;
   const cg = r.colorGrading;
-  if (cg?.needed) {
+  if (needed(cg, cg?.wheels?.length)) {
     const wheels = [];
     for (const w of Array.isArray(cg.wheels) ? cg.wheels : []) {
       if (!["Shadows", "Midtones", "Highlights", "Global"].includes(w?.range) || wheels.some((x) => x.range === w.range)) continue;
@@ -112,7 +125,7 @@ export function validateRecommendation(raw) {
   for (const m of Array.isArray(r.masks) ? r.masks : []) {
     if (!MASK_TYPES.includes(m?.type)) continue;
     const adj = new Map();
-    for (const a of Array.isArray(m.adjustments) ? m.adjustments : []) {
+    for (const a of asSliderList(m.adjustments)) {
       if (!MASK_SLIDERS.includes(a?.slider)) continue;
       const v = clamp(a.value, RANGES.mask[a.slider] || RANGES.mask._default);
       if (v !== 0) adj.set(a.slider, v);
