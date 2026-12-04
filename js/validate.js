@@ -62,7 +62,14 @@ export function validateRecommendation(raw) {
   };
 
   const lens = !!r.optics?.enableLensProfile, ca = !!r.optics?.removeChromaticAberration;
-  out.optics = lens || ca ? { enableLensProfile: lens, removeChromaticAberration: ca, why: s(r.optics?.why) } : null;
+  const df = r.optics?.defringe;
+  const defringe = df && (df.purpleAmount > 0 || df.greenAmount > 0) ? {
+    purpleAmount: clamp(df.purpleAmount, { min: 0, max: 20, step: 1, def: 0 }), purpleHueLo: clamp(df.purpleHueLo ?? 30, { min: 0, max: 100, step: 1 }), purpleHueHi: clamp(df.purpleHueHi ?? 70, { min: 0, max: 100, step: 1 }),
+    greenAmount: clamp(df.greenAmount, { min: 0, max: 20, step: 1, def: 0 }), greenHueLo: clamp(df.greenHueLo ?? 40, { min: 0, max: 100, step: 1 }), greenHueHi: clamp(df.greenHueHi ?? 60, { min: 0, max: 100, step: 1 }),
+  } : null;
+  const manualVignette = isNum(r.optics?.manualVignette) ? clamp(r.optics.manualVignette, { min: -100, max: 100, step: 1, def: 0 }) : 0;
+  out.optics = lens || ca || defringe || manualVignette
+    ? { enableLensProfile: lens, removeChromaticAberration: ca, defringe, manualVignette, why: s(r.optics?.why) } : null;
 
   const angle = clamp(r.crop?.angle, RANGES.cropAngle);
   const aspect = ASPECTS.includes(r.crop?.aspectRatio) ? r.crop.aspectRatio : "Original (3:2)";

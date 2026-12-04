@@ -13,34 +13,45 @@ import { buildChatPrompt, parseChatReply } from "./chat.js";
 import { measure, downsampleImageData } from "./auto/features.js";
 import { autoEdit } from "./auto/engine.js";
 import { detectFaces, measureFaces } from "./auto/faces.js";
+import { applyFeedback, FEEDBACK_EXAMPLES } from "./auto/refine.js";
+import { groupSeries, harmonize, sharedOnly } from "./auto/series.js";
+import { lightAt } from "./auto/sun.js";
+import { saveEntry, listEntries, deleteEntry, clearHistory } from "./db.js";
 
 const $ = (id) => document.getElementById(id);
-const el = {
-  dropzone: $("dropzone"), fileInput: $("fileInput"), dzEmpty: $("dzEmpty"), img: $("previewImg"),
-  gammaBanner: $("gammaBanner"), histWrap: $("histWrap"), histCanvas: $("histCanvas"), histTip: $("histTip"),
-  histStats: $("histStats"), exifList: $("exifList"), styleSelect: $("styleSelect"), intent: $("intentInput"),
-  analyzeBtn: $("analyzeBtn"), progress: $("progress"), error: $("errorBanner"), results: $("results"),
-  copyBtn: $("copyBtn"), xmpBtn: $("xmpBtn"), cost: $("costLabel"), xmpNote: $("xmpNote"), out: $("recOutput"),
-  settingsBtn: $("settingsBtn"), dialog: $("settingsDialog"), apiKeyInput: $("apiKeyInput"),
-  lrVersionSelect: $("lrVersionSelect"), defaultStyleSelect: $("defaultStyleSelect"), clearKeyBtn: $("clearKeyBtn"),
-  badge: $("lrVersionBadge"), modeSelect: $("modeSelect"), apiKeyRow: $("apiKeyRow"),
-  manual: $("manual"), copyImgBtn: $("copyImgBtn"), dlImgBtn: $("dlImgBtn"), copyPromptBtn: $("copyPromptBtn"),
-  replyInput: $("replyInput"), parseReplyBtn: $("parseReplyBtn"), secondOpinion: $("secondOpinion"), askClaudeBtn: $("askClaudeBtn"),
-  faceLayer: $("faceLayer"), peopleRow: $("peopleRow"), peopleChk: $("peopleChk"), peopleStatus: $("peopleStatus"),
+const el = Object.fromEntries([
+  "dropzone", "fileInput", "dzEmpty", "previewImg", "gammaBanner", "histWrap", "histCanvas", "histTip", "histStats", "exifList",
+  "styleSelect", "intentInput", "analyzeBtn", "progress", "errorBanner", "results", "copyBtn", "xmpBtn", "seriesXmpBtn", "costLabel",
+  "xmpNote", "recOutput", "settingsBtn", "settingsDialog", "apiKeyInput", "lrVersionSelect", "defaultStyleSelect", "clearKeyBtn",
+  "lrVersionBadge", "modeSelect", "apiKeyRow", "manual", "copyImgBtn", "dlImgBtn", "copyPromptBtn", "replyInput", "parseReplyBtn",
+  "secondOpinion", "askClaudeBtn", "faceLayer", "peopleRow", "peopleChk", "peopleStatus", "seriesRow", "seriesChk", "seriesStatus",
+  "filmstrip", "refineBox", "refineForm", "refineInput", "refineChips", "refineMsg", "chatRefine", "copyFollowupBtn", "chatRefineReply",
+  "chatRefineApplyBtn", "historyBtn", "historyDialog", "historyList", "clearHistoryBtn",
+].map((id) => [id, $(id)]));
+el.img = el.previewImg; el.intent = el.intentInput; el.error = el.errorBanner; el.out = el.recOutput; el.cost = el.costLabel;
+
+const state = {
+  photos: [],            // every loaded photo (see processFile)
+  activeId: null,
+  batch: 0,
+  busy: false,
+  abort: null,
+  seriesOf: new Map(),   // photo id → series id
+  feedback: new Map(),   // photo id or series id → feedback strings (built-in engine)
+  faceQueue: Promise.resolve(),
 };
+const active = () => state.photos.find((p) => p.id === state.activeId) || null;
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
 
-/** Current photo + last analysis. */
-const state = { photo: null, result: null, busy: false, abort: null, previewUrl: null };
-
-// ---------- setup ----------
+// ---------- setup / settings ----------
 function fillStyles(select, value) {
   select.innerHTML = STYLES.map((s) => `<option${s === value ? " selected" : ""}>${s}</option>`).join("");
 }
 function refreshPrefsUI() {
   const p = getPrefs();
   fillStyles(el.styleSelect, el.styleSelect.value || p.style);
-  el.badge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
-  el.analyzeBtn.textContent = { auto: "Analyze", chat: "Analyze with Claude.ai", api: "Analyze with Claude" }[p.engine] || "Analyze";
+  el.lrVersionBadge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
+  if (!state.busy) el.analyzeBtn.textContent = { auto: "Analyze", chat: "Analyze with Claude.ai", api: "Analyze with Claude" }[p.engine] || "Analyze";
 }
 fillStyles(el.styleSelect, getPrefs().style);
 refreshPrefsUI();
@@ -55,18 +66,17 @@ function openSettings() {
   el.modeSelect.value = p.engine;
   el.apiKeyRow.hidden = p.engine !== "api";
   fillStyles(el.defaultStyleSelect, p.style);
-  el.dialog.showModal();
+  el.settingsDialog.showModal();
 }
 el.modeSelect.addEventListener("change", () => { el.apiKeyRow.hidden = el.modeSelect.value !== "api"; });
-el.dialog.addEventListener("close", () => {
-  if (el.dialog.returnValue !== "save") return;
+el.settingsDialog.addEventListener("close", () => {
+  if (el.settingsDialog.returnValue !== "save") return;
   setApiKey(el.apiKeyInput.value);
   const before = getPrefs();
   setPrefs({ lrVersion: el.lrVersionSelect.value, style: el.defaultStyleSelect.value, engine: el.modeSelect.value });
   if (before.style !== el.defaultStyleSelect.value) el.styleSelect.value = el.defaultStyleSelect.value;
   refreshPrefsUI();
-  // Re-render existing results with the other version's panel names.
-  if (state.result) renderResult();
+  if (active()?.result) renderResult();
   hideError();
 });
 el.clearKeyBtn.addEventListener("click", () => { el.apiKeyInput.value = ""; setApiKey(""); });
@@ -98,15 +108,24 @@ function showError(msg, { action, onAction } = {}) {
 }
 function hideError() { el.error.hidden = true; }
 
-// ---------- file input ----------
-el.fileInput.addEventListener("change", () => { const f = el.fileInput.files?.[0]; if (f) handleFile(f); el.fileInput.value = ""; });
+// ---------- loading photos ----------
+let appendNext = false;
+el.fileInput.addEventListener("change", () => {
+  const files = [...(el.fileInput.files || [])];
+  if (files.length) handleFiles(files, { append: appendNext });
+  appendNext = false;
+  el.fileInput.value = "";
+});
 el.dropzone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.fileInput.click(); } });
 ["dragenter", "dragover"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.add("drag"); }));
 ["dragleave", "drop"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.remove("drag"); }));
-el.dropzone.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) handleFile(f); });
-// Allow dropping anywhere on the page.
+el.dropzone.addEventListener("drop", (e) => { const f = [...(e.dataTransfer?.files || [])]; if (f.length) handleFiles(f, { append: e.shiftKey }); });
 document.addEventListener("dragover", (e) => e.preventDefault());
-document.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer?.files?.[0]; if (f && !el.dropzone.contains(e.target)) handleFile(f); });
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = [...(e.dataTransfer?.files || [])];
+  if (f.length && !el.dropzone.contains(e.target)) handleFiles(f, { append: el.filmstrip.contains(e.target) });
+});
 
 function readAsArrayBuffer(file) {
   return new Promise((resolve, reject) => {
@@ -117,93 +136,103 @@ function readAsArrayBuffer(file) {
   });
 }
 
-async function handleFile(file) {
+async function handleFiles(files, { append = false } = {}) {
   state.abort?.abort();
   hideError();
-  el.results.hidden = true;
-  el.manual.hidden = true;
-  el.replyInput.value = "";
-  el.peopleRow.hidden = true;
-  el.faceLayer.innerHTML = "";
-  el.gammaBanner.hidden = true;
-  state.result = null;
-  state.photo = null;
-  el.analyzeBtn.disabled = true;
-  setSteps(["Reading file", "Extracting embedded preview", "Reading camera data", "Computing histogram"]);
-  try {
-    step(0, "active", `${(file.size / 1e6).toFixed(1)} MB`);
-    const buffer = await readAsArrayBuffer(file);
-    step(1, "active");
-    const ex = extractPreview(buffer, file.name);
-    step(1, "done", `${ex.preview.width}×${ex.preview.height} ${ex.isEmbeddedPreview ? "embedded JPEG" : ex.format}`);
-    step(2, "active");
-    const exif = ex.exif;
-    step(3, "active");
-    const full = await decodePreview(ex.preview.bytes, ex.preview.mime, ex.orientation);
-    const hist = computeHistogram(getImageData(full));
-    const sendCanvas = resizeCanvas(full);
-    const imageBase64 = canvasToBase64Jpeg(sendCanvas);
-
-    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
-    const blob = await new Promise((r) => sendCanvas.toBlob(r, "image/jpeg", 0.9));
-    state.previewUrl = URL.createObjectURL(blob);
-    el.img.src = state.previewUrl;
-    el.img.hidden = false;
-    el.dzEmpty.hidden = true;
-    el.dropzone.classList.add("has-image");
-
-    const gammaWarning = gammaWarningText(exif, hist.stats);
-    state.photo = {
-      fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning, sendCanvas,
-      features: measure(downsampleImageData(full, 512)),
-      small: downsampleImageData(full, 512),
-      faces: null, facesPromise: null,
-      sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
-      isEmbeddedPreview: ex.isEmbeddedPreview,
-    };
-    finishSteps();
-    renderExif(exif, ex);
-    renderHistogram(hist);
-    if (exif.gammaKind === "log" || exif.gammaKind === "hlg" || exif.gammaKind === "cine") {
-      el.gammaBanner.textContent = `⚠ Shot in ${exif.pictureProfile}. The preview looks flat and washed out by design. Claude has been told not to over-correct contrast and saturation; the RAW itself isn't affected.`;
-      el.gammaBanner.hidden = false;
-    } else if (hist.stats.looksFlat) {
-      el.gammaBanner.textContent = "⚠ This preview looks unusually flat (possible log profile or heavy haze). Claude has been told not to over-correct.";
-      el.gammaBanner.hidden = false;
-    }
-    el.analyzeBtn.disabled = false;
-    setTimeout(() => { el.progress.hidden = true; }, 900);
-    startFaceDetection(state.photo, full);
-  } catch (e) {
-    console.error(e);
-    el.progress.hidden = true;
-    if (e instanceof ExtractError) showError(e.message);
-    else showError(`Couldn't process ${file.name}: ${e.message}`);
+  if (!append) {
+    for (const p of state.photos) if (p.previewUrl?.startsWith("blob:")) URL.revokeObjectURL(p.previewUrl);
+    state.photos = [];
+    state.activeId = null;
+    state.feedback.clear();
+    el.results.hidden = true;
+    el.manual.hidden = true;
   }
+  const batch = ++state.batch;
+  const failures = [];
+  setSteps(files.map((f) => f.name));
+  for (let i = 0; i < files.length; i++) {
+    step(i, "active", `${(files[i].size / 1e6).toFixed(1)} MB`);
+    try {
+      const photo = await processFile(files[i], batch);
+      state.photos.push(photo);
+      step(i, "done", `${photo.previewSize}`);
+      if (!state.activeId || i === 0) setActive(photo.id);
+      else renderFilmstrip();
+      queueFaceDetection(photo);
+    } catch (e) {
+      console.error(e);
+      failures.push(e instanceof ExtractError ? `${files[i].name}: ${e.message}` : `${files[i].name}: ${e.message}`);
+      step(i, "done", "failed");
+    }
+  }
+  finishSteps();
+  regroupSeries();
+  renderControlsForActive();
+  if (failures.length) showError(failures.join("  •  "));
+  setTimeout(() => { el.progress.hidden = true; }, 900);
+}
+
+/** Read a file, pull the preview and measure it. Keeps only small, re-usable pieces in memory. */
+async function processFile(file, batch) {
+  const buffer = await readAsArrayBuffer(file);
+  const ex = extractPreview(buffer, file.name);
+  const full = await decodePreview(ex.preview.bytes, ex.preview.mime, ex.orientation);
+  const hist = computeHistogram(getImageData(full));
+  const sendCanvas = resizeCanvas(full);
+  const small = downsampleImageData(full, 512);
+  const imageBlob = await new Promise((r) => sendCanvas.toBlob(r, "image/jpeg", 0.9));
+  const thumbCanvas = resizeCanvas(sendCanvas, 360);
+  const photo = {
+    id: uid(), batch, fileName: file.name, format: ex.format, exif: ex.exif, hist,
+    imageBase64: canvasToBase64Jpeg(sendCanvas), imageBlob, previewUrl: URL.createObjectURL(imageBlob),
+    thumbUrl: thumbCanvas.toDataURL("image/jpeg", 0.75),
+    small, features: measure(small),
+    faces: null, facesPromise: null, peopleOverride: null,
+    gammaWarning: gammaWarningText(ex.exif, hist.stats),
+    sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
+    isEmbeddedPreview: ex.isEmbeddedPreview,
+    result: null, historyId: null, createdAt: Date.now(),
+  };
+  photo._detectCanvas = sendCanvas; // released after face detection
+  return photo;
 }
 
 // ---------- people ----------
-function startFaceDetection(photo, canvas) {
-  el.peopleRow.hidden = false;
-  el.peopleChk.checked = false;
-  el.peopleStatus.textContent = "· looking for people…";
-  drawFaceBoxes([]);
-  photo.facesPromise = detectFaces(canvas)
-    .then((boxes) => {
-      if (state.photo !== photo) return;
+function queueFaceDetection(photo) {
+  photo.facesPromise = state.faceQueue = state.faceQueue.then(async () => {
+    try {
+      const boxes = await detectFaces(photo._detectCanvas);
       photo.faces = measureFaces(photo.small, boxes);
-      const n = photo.faces.length;
-      el.peopleChk.checked = n > 0;
-      el.peopleStatus.textContent = n ? `· ${n} ${n === 1 ? "face" : "faces"} found (outlined)` : "· none found. Tick this if there are people";
-      drawFaceBoxes(photo.faces);
-      if (state.result?.source === "Built-in") runBuiltIn();
-    })
-    .catch((e) => {
+    } catch (e) {
       console.warn("Face detection unavailable", e);
-      if (state.photo !== photo) return;
       photo.faces = [];
-      el.peopleStatus.textContent = "· couldn't run face detection here. Tick this if there are people";
-    });
+      photo.faceError = true;
+    }
+    photo._detectCanvas = null;
+    if (photo.id === state.activeId) {
+      renderPeople(photo);
+      if (photo.result?.source === "Built-in") runBuiltIn();
+    }
+  });
+}
+function peopleInput(p) {
+  if (p.peopleOverride === false) return null;
+  const faces = p.faces || [];
+  if (p.peopleOverride === true || faces.length) return { faces, flagged: p.peopleOverride === true };
+  return null;
+}
+function renderPeople(p) {
+  el.peopleRow.hidden = false;
+  if (p.faces === null && !p.fromHistory) {
+    el.peopleChk.checked = p.peopleOverride === true;
+    el.peopleStatus.textContent = "· looking for people…";
+  } else {
+    const n = (p.faces || []).length;
+    el.peopleChk.checked = p.peopleOverride ?? n > 0;
+    el.peopleStatus.textContent = p.faceError ? "· couldn't run face detection here. Tick this if there are people"
+      : n ? `· ${n} ${n === 1 ? "face" : "faces"} found (outlined)` : "· none found. Tick this if there are people";
+  }
+  drawFaceBoxes(p.faces || []);
 }
 function drawFaceBoxes(faces) {
   const img = el.img;
@@ -217,15 +246,106 @@ function drawFaceBoxes(faces) {
     el.faceLayer.append(d);
   }
 }
-window.addEventListener("resize", () => { if (state.photo?.faces) drawFaceBoxes(state.photo.faces); });
-el.img.addEventListener("load", () => { if (state.photo?.faces) drawFaceBoxes(state.photo.faces); });
-el.peopleChk.addEventListener("change", () => { if (state.result?.source === "Built-in") runBuiltIn(); });
-function peopleInput() {
-  if (!el.peopleChk.checked) return null;
-  return { faces: state.photo?.faces || [], flagged: true };
+window.addEventListener("resize", () => { const p = active(); if (p) { drawFaceBoxes(p.faces || []); drawHistogram(el.histCanvas, p.hist); } });
+el.img.addEventListener("load", () => { const p = active(); if (p) drawFaceBoxes(p.faces || []); });
+el.peopleChk.addEventListener("change", () => {
+  const p = active();
+  if (!p) return;
+  p.peopleOverride = el.peopleChk.checked;
+  if (p.result?.source === "Built-in") runBuiltIn();
+});
+
+// ---------- series ----------
+function regroupSeries() {
+  state.seriesOf = groupSeries(state.photos.filter((p) => !p.fromHistory));
+  for (const p of state.photos) if (p.fromHistory) state.seriesOf.set(p.id, `h-${p.id}`);
+}
+function seriesMembers(p) {
+  const sid = state.seriesOf.get(p.id);
+  return sid ? state.photos.filter((x) => state.seriesOf.get(x.id) === sid) : [p];
+}
+const matching = (p) => el.seriesChk.checked && seriesMembers(p).length > 1 && getPrefs().engine === "auto";
+const fbKey = (p) => (matching(p) ? state.seriesOf.get(p.id) : p.id);
+function renderSeriesRow(p) {
+  const members = seriesMembers(p);
+  el.seriesRow.hidden = members.length < 2;
+  if (members.length < 2) return;
+  const times = members.map((m) => m.exif.captureTime).filter(Boolean).map((t) => t.hour * 60 + t.minute);
+  const span = times.length > 1 ? Math.max(...times) - Math.min(...times) : null;
+  el.seriesStatus.textContent = `· ${members.length} photos${span !== null ? ` taken within ${Math.max(1, span)} min` : " loaded together"}${getPrefs().engine !== "auto" ? " (built-in engine only)" : ""}`;
+}
+el.seriesChk.addEventListener("change", () => {
+  const p = active();
+  if (p?.result?.source === "Built-in") runBuiltIn();
+});
+
+// ---------- filmstrip / active photo ----------
+function renderFilmstrip() {
+  const show = state.photos.length > 1;
+  el.filmstrip.hidden = !state.photos.length;
+  el.filmstrip.innerHTML = "";
+  for (const p of state.photos) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = p.id === state.activeId ? "active" : "";
+    b.title = p.fileName;
+    b.innerHTML = `<img src="${p.thumbUrl}" alt="">${p.result ? '<span class="dot" title="Analyzed"></span>' : ""}`;
+    b.addEventListener("click", () => setActive(p.id));
+    el.filmstrip.append(b);
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "add";
+  add.title = "Add more photos (same series or not)";
+  add.textContent = "+";
+  add.addEventListener("click", () => { appendNext = true; el.fileInput.click(); });
+  el.filmstrip.append(add);
+  if (!show && !state.photos.length) el.filmstrip.hidden = true;
 }
 
-function renderExif(e, ex) {
+function setActive(id) {
+  state.activeId = id;
+  const p = active();
+  if (!p) return;
+  hideError();
+  el.img.src = p.previewUrl;
+  el.img.hidden = false;
+  el.dzEmpty.hidden = true;
+  el.dropzone.classList.add("has-image");
+  renderExif(p);
+  renderHistogram(p.hist);
+  el.gammaBanner.hidden = true;
+  const ex = p.exif;
+  if (ex.gammaKind === "log" || ex.gammaKind === "hlg" || ex.gammaKind === "cine") {
+    el.gammaBanner.textContent = `⚠ Shot in ${ex.pictureProfile}. The preview looks flat and washed out by design; recommendations account for it, and the RAW itself isn't affected.`;
+    el.gammaBanner.hidden = false;
+  } else if (p.hist.stats.looksFlat) {
+    el.gammaBanner.textContent = "⚠ This preview looks unusually flat (possible log profile or heavy haze), so recommendations avoid over-correcting.";
+    el.gammaBanner.hidden = false;
+  }
+  el.analyzeBtn.disabled = false;
+  el.manual.hidden = true;
+  el.chatRefine.hidden = true;
+  if (p.result) {
+    el.styleSelect.value = p.result.style;
+    el.intent.value = p.result.intent || "";
+    renderResult();
+  } else el.results.hidden = true;
+  renderFilmstrip();
+  renderControlsForActive();
+}
+function renderControlsForActive() {
+  const p = active();
+  if (!p) return;
+  renderPeople(p);
+  renderSeriesRow(p);
+}
+
+function renderExif(p) {
+  const e = p.exif;
+  const t = e.captureTime;
+  const sun = t ? lightAt(t) : null;
+  const when = t ? `${new Date(t.year, t.month - 1, t.day).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}, ${((t.hour + 11) % 12) + 1}:${String(t.minute).padStart(2, "0")} ${t.hour < 12 ? "AM" : "PM"}` : "";
   const rows = [
     ["Camera", [e.make, e.model].filter(Boolean).join(" ")],
     ["Lens", e.lens + (e.lensSpec && !e.lens?.includes(e.lensSpec) ? ` (${e.lensSpec})` : "")],
@@ -235,11 +355,12 @@ function renderExif(e, ex) {
     ["ISO", e.iso],
     ["Exp. comp.", e.exposureCompensation !== undefined ? `${e.exposureCompensation > 0 ? "+" : ""}${+e.exposureCompensation.toFixed(2)} EV` : ""],
     ["Mode", [e.exposureProgram, e.meteringMode].filter(Boolean).join(" · ")],
-    ["White balance", e.whiteBalance + (e.colorTemperatureSetting ? ` (${e.colorTemperatureSetting} K)` : "")],
+    ["White balance", e.whiteBalance ? e.whiteBalance + (e.colorTemperatureSetting ? ` (${e.colorTemperatureSetting} K)` : "") : ""],
     ["Creative Style", e.creativeStyle],
     ["Picture Profile", e.pictureProfile],
     ["DRO", e.dynamicRangeOptimizer],
-    ["Preview", `${ex.preview.width}×${ex.preview.height} ${ex.isEmbeddedPreview ? "embedded JPEG" : ex.format}`],
+    ["Taken", when ? `${when}${sun ? ` · ${sun.label} (≈${sun.elevation}°)` : ""}` : ""],
+    ["Preview", p.fromHistory ? "from history (thumbnail)" : `${p.previewSize} ${p.isEmbeddedPreview ? "embedded JPEG" : p.format}`],
   ].filter(([, v]) => v !== undefined && v !== "" && v !== null && !String(v).startsWith("undefined"));
   el.exifList.innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${String(v).replace(/</g, "&lt;")}</dd>`).join("");
   el.exifList.hidden = false;
@@ -256,14 +377,12 @@ function renderHistogram(hist) {
     ["Range (1st–99th pct)", `${s.percentiles.p1} – ${s.percentiles.p99}`],
   ].map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
 }
-attachHistogramHover(el.histCanvas, el.histTip, () => state.photo?.hist);
-window.addEventListener("resize", () => { if (state.photo) drawHistogram(el.histCanvas, state.photo.hist); });
+attachHistogramHover(el.histCanvas, el.histTip, () => active()?.hist);
 
 // ---------- analysis ----------
 el.analyzeBtn.addEventListener("click", runAnalysis);
 
-function buildRequestText(style, intent) {
-  const p = state.photo;
+function buildRequestText(p, style, intent) {
   return buildUserText({
     exif: exifForApi(p.exif),
     stats: { ...p.hist.stats, pixels: undefined },
@@ -275,47 +394,48 @@ function buildRequestText(style, intent) {
       : `a ${p.format} file (not a RAW), sent at ${p.sentSize}. Treat RAW-specific headroom advice accordingly`,
   });
 }
+const needsImage = (p) => {
+  if (p.imageBase64) return false;
+  showError("This entry came from history, which keeps only a thumbnail. Load the RAW file again to ask Claude about it; the built-in engine still works.");
+  return true;
+};
 
 async function runAnalysis() {
-  if (!state.photo || state.busy) return;
+  const p = active();
+  if (!p || state.busy) return;
   const engine = getPrefs().engine;
-  if (engine === "auto") {
-    // Give face detection a moment to finish (first run downloads the detector).
-    if (state.photo.faces === null && state.photo.facesPromise) {
-      el.analyzeBtn.textContent = "Looking for people…";
-      await Promise.race([state.photo.facesPromise, new Promise((r) => setTimeout(r, 15000))]);
-      refreshPrefsUI();
-    }
-    runBuiltIn();
-    return;
-  }
+  if (engine === "auto") { await runBuiltIn(); return; }
+  if (needsImage(p)) return;
   if (engine !== "api") { showManual(); return; }
+  await runApi(p, []);
+}
+
+async function runApi(p, followUps) {
   const apiKey = getApiKey();
   if (!apiKey) { showError("Add your Anthropic API key in Settings first.", { action: "Open settings", onAction: openSettings }); return; }
   hideError();
   state.busy = true;
   el.analyzeBtn.disabled = true;
   el.analyzeBtn.textContent = "Analyzing…";
-  const p = state.photo;
   const prefs = getPrefs();
-  const style = el.styleSelect.value;
-  const intent = el.intent.value.trim();
+  const style = followUps.length ? p.result.style : el.styleSelect.value;
+  const intent = followUps.length ? p.result.intent : el.intent.value.trim();
   setSteps(["Preparing image & data (GPS removed)", `Sending to Claude (${MODEL})`, "Analyzing", "Validating slider values"]);
   const controller = new AbortController();
   state.abort = controller;
   try {
     step(0, "active");
-    const userText = buildRequestText(style, intent);
+    const userText = buildRequestText(p, style, intent);
     step(1, "active");
     const res = await analyzePhoto({
-      apiKey, system: buildSystemPrompt(prefs.lrVersion), userText, imageBase64: p.imageBase64, signal: controller.signal,
+      apiKey, system: buildSystemPrompt(prefs.lrVersion), userText, imageBase64: p.imageBase64, signal: controller.signal, followUps,
       onProgress: (msg) => { step(2, "active", msg); },
     });
     step(3, "active");
-    const rec = validateRecommendation(res.raw);
-    state.result = { rec, raw: res.raw, cost: res.cost, model: res.model, fallbackUsed: res.fallbackUsed, style, intent, lrVersion: prefs.lrVersion };
+    p.result = { rec: validateRecommendation(res.raw), raw: res.raw, cost: res.cost, model: res.model, fallbackUsed: res.fallbackUsed, source: "Claude API", style, intent, lrVersion: prefs.lrVersion, followUps };
     finishSteps();
-    renderResult();
+    if (p.id === state.activeId) renderResult();
+    saveHistory(p);
     setTimeout(() => { el.progress.hidden = true; }, 600);
   } catch (e) {
     console.error(e);
@@ -323,41 +443,129 @@ async function runAnalysis() {
     if (e instanceof AnalysisError) {
       if (e.kind === "aborted") return;
       const keyIssue = e.kind === "bad-key" || e.kind === "no-key";
-      showError(e.message, keyIssue ? { action: "Open settings", onAction: openSettings } : { action: "Retry", onAction: runAnalysis });
+      showError(e.message, keyIssue ? { action: "Open settings", onAction: openSettings } : { action: "Retry", onAction: () => runApi(p, followUps) });
     } else showError(`Unexpected error: ${e.message}`);
   } finally {
     state.busy = false;
-    el.analyzeBtn.disabled = !state.photo;
+    el.analyzeBtn.disabled = !active();
     refreshPrefsUI();
   }
 }
 
-// ---------- built-in engine ----------
-function runBuiltIn() {
-  if (!state.photo) return;
+// ---------- built-in engine (+ series matching + refinement) ----------
+async function runBuiltIn() {
+  const p = active();
+  if (!p) return;
   hideError();
-  const p = state.photo;
+  const group = matching(p) ? seriesMembers(p) : [p];
+  const pending = group.filter((m) => m.faces === null && m.facesPromise);
+  if (pending.length) {
+    el.analyzeBtn.textContent = "Looking for people…";
+    await Promise.race([Promise.all(pending.map((m) => m.facesPromise)), new Promise((r) => setTimeout(r, 15000))]);
+    refreshPrefsUI();
+  }
   const style = el.styleSelect.value, intent = el.intent.value.trim();
   try {
-    const raw = autoEdit(p.features, p.hist.stats, p.exif, style, intent, peopleInput());
-    const rec = validateRecommendation(raw);
-    state.result = { rec, raw, cost: null, source: "Built-in", style, intent, lrVersion: getPrefs().lrVersion };
+    let raws = group.map((m) => autoEdit(m.features, m.hist.stats, m.exif, style, intent, peopleInput(m)));
+    if (group.length > 1) raws = harmonize(raws);
+    const fb = state.feedback.get(fbKey(p)) || [];
+    group.forEach((m, i) => {
+      const { raw, applied, unknown } = applyFeedback(raws[i], fb);
+      m.result = { rec: validateRecommendation(raw), raw, source: "Built-in", style, intent, lrVersion: getPrefs().lrVersion, applied, unknown, seriesSize: group.length, feedback: fb.slice() };
+      saveHistory(m);
+    });
     el.manual.hidden = true;
     renderResult();
+    renderFilmstrip();
   } catch (e) {
     console.error(e);
     showError(`The built-in analysis failed: ${e.message}`);
   }
 }
-// Re-run instantly when the style or request changes after a built-in analysis.
 let intentTimer = null;
-el.styleSelect.addEventListener("change", () => { if (state.result?.source === "Built-in") runBuiltIn(); });
+el.styleSelect.addEventListener("change", () => { if (active()?.result?.source === "Built-in") runBuiltIn(); });
 el.intent.addEventListener("input", () => {
-  if (state.result?.source !== "Built-in") return;
+  if (active()?.result?.source !== "Built-in") return;
   clearTimeout(intentTimer);
   intentTimer = setTimeout(runBuiltIn, 400);
 });
-el.askClaudeBtn.addEventListener("click", () => showManual(true));
+el.askClaudeBtn.addEventListener("click", () => { const p = active(); if (p && !needsImage(p)) showManual(true); });
+
+// ---------- refinement ----------
+el.refineForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const p = active();
+  const text = el.refineInput.value.trim();
+  if (!p?.result || !text) return;
+  hideError();
+  if (p.result.source === "Built-in") {
+    const key = fbKey(p);
+    state.feedback.set(key, [...(state.feedback.get(key) || []), text]);
+    el.refineInput.value = "";
+    await runBuiltIn();
+  } else if (p.result.source === "Claude API") {
+    if (needsImage(p)) return;
+    el.refineInput.value = "";
+    await runApi(p, [...(p.result.followUps || []), { previous: JSON.stringify(p.result.raw), feedback: text }]);
+  } else {
+    // Claude.ai: copy a follow-up for the same chat, then paste the revised reply.
+    p.pendingChatFeedback = text;
+    el.chatRefine.hidden = false;
+    el.chatRefineReply.value = "";
+    el.refineMsg.textContent = "";
+  }
+});
+el.copyFollowupBtn.addEventListener("click", async () => {
+  const p = active();
+  if (!p?.pendingChatFeedback) return;
+  await copyText(`Feedback on your recommendations: "${p.pendingChatFeedback}". Revise them to address it, keeping everything that was already right, and reply with ONLY the complete JSON in the same format as before.`);
+  flash(el.copyFollowupBtn, "Copied ✓");
+});
+el.chatRefineApplyBtn.addEventListener("click", () => {
+  const p = active();
+  if (!p?.result) return;
+  try {
+    const raw = parseChatReply(el.chatRefineReply.value);
+    const followUps = [...(p.result.followUps || []), { feedback: p.pendingChatFeedback }];
+    p.result = { ...p.result, raw, rec: validateRecommendation(raw), followUps };
+    p.pendingChatFeedback = null;
+    el.chatRefine.hidden = true;
+    el.refineInput.value = "";
+    renderResult();
+    saveHistory(p);
+  } catch (e) { showError(e.message); }
+});
+function renderRefine(p) {
+  const r = p.result;
+  el.refineChips.innerHTML = "";
+  if (r.source === "Built-in") {
+    const fb = state.feedback.get(fbKey(p)) || [];
+    fb.forEach((text, i) => {
+      const labels = r.applied?.find((a) => a.text === text)?.labels || [];
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.innerHTML = `${escapeHtml(text)}${labels.length ? ` <small>→ ${escapeHtml(labels.join(", "))}</small>` : ' <small>→ not understood</small>'}<button type="button" aria-label="Remove">×</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        const key = fbKey(p);
+        state.feedback.set(key, fb.filter((_, j) => j !== i));
+        runBuiltIn();
+      });
+      el.refineChips.append(chip);
+    });
+    el.refineMsg.textContent = r.unknown?.length
+      ? `Didn't understand: “${r.unknown.join("”, “")}”. Try things like: ${FEEDBACK_EXAMPLES.slice(0, 6).join(", ")}.`
+      : matching(p) && fb.length ? `Applies to all ${seriesMembers(p).length} photos in this series.` : "";
+  } else {
+    for (const f of r.followUps || []) {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.innerHTML = `${escapeHtml(f.feedback)} <small>→ Claude revised</small>`;
+      el.refineChips.append(chip);
+    }
+    el.refineMsg.textContent = r.source === "Claude API" ? "Each refinement is a follow-up to Claude (billed like an analysis)." : "";
+  }
+}
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 // ---------- free mode: copy/paste with Claude.ai ----------
 function showManual(keepResults = false) {
@@ -366,37 +574,41 @@ function showManual(keepResults = false) {
   el.manual.hidden = false;
   el.manual.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
-
 el.copyPromptBtn.addEventListener("click", async () => {
-  if (!state.photo) return;
+  const p = active();
+  if (!p || needsImage(p)) return;
   const prefs = getPrefs();
-  state.pending = { style: el.styleSelect.value, intent: el.intent.value.trim(), lrVersion: prefs.lrVersion };
-  const prompt = buildChatPrompt(prefs.lrVersion, buildRequestText(state.pending.style, state.pending.intent));
-  await copyText(prompt);
+  p.pending = { style: el.styleSelect.value, intent: el.intent.value.trim(), lrVersion: prefs.lrVersion };
+  await copyText(buildChatPrompt(prefs.lrVersion, buildRequestText(p, p.pending.style, p.pending.intent)));
   flash(el.copyPromptBtn, "Copied ✓");
 });
-
 el.copyImgBtn.addEventListener("click", async () => {
-  if (!state.photo) return;
+  const p = active();
+  if (!p?.imageBlob) return;
   try {
-    // Pass a promise so the write starts inside the click (required by Safari and Chrome).
-    const blob = new Promise((r) => state.photo.sendCanvas.toBlob(r, "image/png"));
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    // The clipboard write must start inside the click, so hand it a promise for the PNG.
+    const png = (async () => {
+      const bmp = await createImageBitmap(p.imageBlob);
+      const c = Object.assign(document.createElement("canvas"), { width: bmp.width, height: bmp.height });
+      c.getContext("2d").drawImage(bmp, 0, 0);
+      return new Promise((r) => c.toBlob(r, "image/png"));
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
     flash(el.copyImgBtn, "Copied ✓");
   } catch {
     showError("This browser can't copy images. Use \"Download photo\" and attach it in Claude.ai instead.");
   }
 });
-
 el.dlImgBtn.addEventListener("click", () => {
-  if (!state.photo) return;
-  const a = Object.assign(document.createElement("a"), { href: state.previewUrl, download: `${state.photo.fileName.replace(/\.[^.]+$/, "")}_preview.jpg` });
+  const p = active();
+  if (!p?.imageBlob) return;
+  const a = Object.assign(document.createElement("a"), { href: p.previewUrl, download: `${p.fileName.replace(/\.[^.]+$/, "")}_preview.jpg` });
   document.body.append(a); a.click(); a.remove();
   flash(el.dlImgBtn, "Downloaded ✓");
 });
-
 el.parseReplyBtn.addEventListener("click", () => {
-  if (!state.photo) return;
+  const p = active();
+  if (!p) return;
   hideError();
   try {
     const raw = parseChatReply(el.replyInput.value);
@@ -404,9 +616,12 @@ el.parseReplyBtn.addEventListener("click", () => {
     if (!rec.diagnosis && !rec.light.length && !rec.color.length && !rec.masks.length) {
       throw new Error("That reply didn't contain any recommendations. Check you pasted Claude's answer to the instructions.");
     }
-    const pend = state.pending || { style: el.styleSelect.value, intent: el.intent.value.trim() };
-    state.result = { rec, raw, cost: null, source: "Claude.ai", style: pend.style, intent: pend.intent, lrVersion: getPrefs().lrVersion };
+    const pend = p.pending || { style: el.styleSelect.value, intent: el.intent.value.trim() };
+    p.result = { rec, raw, source: "Claude.ai", style: pend.style, intent: pend.intent, lrVersion: getPrefs().lrVersion, followUps: [] };
+    el.replyInput.value = "";
     renderResult();
+    renderFilmstrip();
+    saveHistory(p);
     el.manual.hidden = true;
     el.results.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (e) {
@@ -414,8 +629,9 @@ el.parseReplyBtn.addEventListener("click", () => {
   }
 });
 
-function headerFor() {
-  const p = state.photo, e = p.exif, r = state.result;
+// ---------- results ----------
+function headerFor(p) {
+  const e = p.exif, r = p.result;
   const bits = [[e.make, e.model].filter(Boolean).join(" "), e.lens, e.focalLength && `${e.focalLength}mm`, e.fNumber && `f/${e.fNumber}`, formatShutter(e.exposureTime), e.iso && `ISO ${e.iso}`].filter(Boolean);
   return {
     title: `LIGHTROOM EDITS: ${p.fileName}`,
@@ -424,24 +640,30 @@ function headerFor() {
 }
 
 function renderResult() {
-  const r = state.result;
+  const p = active();
+  const r = p?.result;
+  if (!r) { el.results.hidden = true; return; }
   const ver = getPrefs().lrVersion;
   const sections = buildSections(r.rec, ver);
   el.out.innerHTML = sectionsToHtml(r.rec, sections);
-  r.text = sectionsToText(r.rec, sections, headerFor());
+  r.text = sectionsToText(r.rec, sections, headerFor(p));
   el.secondOpinion.hidden = r.source !== "Built-in";
+  el.cost.title = "";
   if (r.source === "Built-in") {
-    el.cost.textContent = "Free · built-in analysis";
+    el.cost.textContent = `Free · built-in analysis${r.seriesSize > 1 ? ` · matched across ${r.seriesSize} photos` : ""}`;
     el.cost.title = "Calculated in your browser from the image's measurements. Nothing was sent anywhere.";
   } else if (r.source === "Claude.ai") {
     el.cost.textContent = "Free · via your Claude.ai account";
-    el.cost.title = "";
   } else if (r.cost) {
     el.cost.textContent = `≈ $${r.cost.usd.toFixed(3)} · ${r.cost.inputTokens.toLocaleString()} in / ${r.cost.outputTokens.toLocaleString()} out tokens${r.fallbackUsed ? ` · answered by fallback model ${r.model}` : ""}`;
     el.cost.title = "Estimated from the token counts the API returned, at list prices. Thinking tokens are billed as output.";
+  } else {
+    el.cost.textContent = r.source || "";
   }
+  el.seriesXmpBtn.hidden = !(r.seriesSize > 1);
   const { skipped } = presetSettings(r.rec);
-  el.xmpNote.textContent = `The preset includes the global sliders. Not included (set by hand): ${skipped.join("; ")}.`;
+  el.xmpNote.textContent = `The preset includes the global sliders. Not included (set by hand): ${skipped.join("; ")}.${r.seriesSize > 1 ? " The series preset holds only the shared look: apply it to all the photos, then set Exposure, Highlights, Shadows, Whites, Blacks and masks per photo." : ""}`;
+  renderRefine(p);
   el.results.hidden = false;
 }
 
@@ -455,30 +677,99 @@ async function copyText(text) {
   }
 }
 el.copyBtn.addEventListener("click", async () => {
-  const text = state.result?.text;
+  const text = active()?.result?.text;
   if (!text) return;
   await copyText(text);
   flash(el.copyBtn, "Copied ✓");
 });
-
-el.xmpBtn.addEventListener("click", () => {
-  const r = state.result;
-  if (!r) return;
-  const base = state.photo.fileName.replace(/\.[^.]+$/, "");
-  const name = `LRCalc ${base} ${r.style}`;
-  const xml = buildXmp(r.rec, {
-    name,
-    description: `Generated for ${state.photo.fileName}. Start from profile: ${r.rec.profile.name}.`,
-  });
+function downloadXmp(rec, name, description) {
+  const xml = buildXmp(rec, { name, description });
   const url = URL.createObjectURL(new Blob([xml], { type: "application/rdf+xml" }));
   const a = Object.assign(document.createElement("a"), { href: url, download: `${name.replace(/[^\w\- &]+/g, "").replace(/\s+/g, "_")}.xmp` });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+el.xmpBtn.addEventListener("click", () => {
+  const p = active();
+  const r = p?.result;
+  if (!r) return;
+  const base = p.fileName.replace(/\.[^.]+$/, "");
+  downloadXmp(r.rec, `LRCalc ${base} ${r.style}`, `Generated for ${p.fileName}. Start from profile: ${r.rec.profile.name}.`);
   flash(el.xmpBtn, "Downloaded ✓");
 });
-
+el.seriesXmpBtn.addEventListener("click", () => {
+  const p = active();
+  const r = p?.result;
+  if (!r) return;
+  const members = seriesMembers(p).map((m) => m.fileName.replace(/\.[^.]+$/, "")).sort();
+  const name = `LRCalc series ${members[0]}-${members[members.length - 1]} ${r.style}`;
+  downloadXmp(sharedOnly(r.rec), name, `Shared look for ${members.length} photos (${members.join(", ")}). Start from profile: ${r.rec.profile.name}. Set exposure sliders and masks per photo.`);
+  flash(el.seriesXmpBtn, "Downloaded ✓");
+});
 function flash(btn, text) {
   const old = btn.textContent;
   btn.textContent = text;
   setTimeout(() => { btn.textContent = old; }, 1500);
+}
+
+// ---------- history ----------
+const saveTimers = new Map();
+function saveHistory(p) {
+  if (!p.result) return;
+  clearTimeout(saveTimers.get(p.id));
+  saveTimers.set(p.id, setTimeout(async () => {
+    p.historyId ||= uid();
+    const r = p.result;
+    const entry = {
+      id: p.historyId, createdAt: p.createdAt, fileName: p.fileName, format: p.format, thumb: p.thumbUrl,
+      exif: p.exif, hist: { lum: Array.from(p.hist.lum), r: Array.from(p.hist.r), g: Array.from(p.hist.g), b: Array.from(p.hist.b), stats: p.hist.stats },
+      features: p.features, faces: p.faces || [], peopleOverride: p.peopleOverride, isEmbeddedPreview: p.isEmbeddedPreview,
+      result: { raw: r.raw, source: r.source, style: r.style, intent: r.intent, lrVersion: r.lrVersion, cost: r.cost || null, model: r.model || null, followUps: r.followUps || [], seriesSize: r.seriesSize || 1 },
+      feedback: r.source === "Built-in" ? (state.feedback.get(fbKey(p)) || []) : [],
+    };
+    try { await saveEntry(entry); } catch (e) { console.warn("Couldn't save history", e); }
+  }, 500));
+}
+
+el.historyBtn.addEventListener("click", openHistory);
+async function openHistory() {
+  let entries = [];
+  try { entries = await listEntries(); } catch (e) { console.warn(e); }
+  el.historyList.innerHTML = entries.length ? "" : '<li class="history-empty">No saved analyses yet. Every analysis is saved here automatically.</li>';
+  for (const e of entries) {
+    const li = document.createElement("li");
+    const when = new Date(e.updatedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    const fbCount = (e.feedback?.length || 0) + (e.result.followUps?.length || 0);
+    li.innerHTML = `<img src="${e.thumb}" alt="">
+      <div class="meta"><strong>${escapeHtml(e.fileName)}</strong>${escapeHtml(e.result.style)} · ${escapeHtml(e.result.source)}${fbCount ? ` · ${fbCount} refinement${fbCount > 1 ? "s" : ""}` : ""}<br>${when}</div>
+      <div class="acts"><button type="button" class="primary">Open</button><button type="button" class="danger" aria-label="Delete">Delete</button></div>`;
+    const [openBtn, delBtn] = li.querySelectorAll("button");
+    openBtn.addEventListener("click", () => { openFromHistory(e); el.historyDialog.close(); });
+    delBtn.addEventListener("click", async () => { await deleteEntry(e.id); li.remove(); });
+    el.historyList.append(li);
+  }
+  el.historyDialog.showModal();
+}
+el.clearHistoryBtn.addEventListener("click", async () => {
+  if (!confirm("Delete all saved analyses from this browser?")) return;
+  await clearHistory();
+  el.historyList.innerHTML = '<li class="history-empty">History cleared.</li>';
+});
+
+function openFromHistory(e) {
+  const existing = state.photos.find((p) => p.historyId === e.id);
+  if (existing) { setActive(existing.id); return; }
+  const hist = { lum: e.hist.lum, r: e.hist.r, g: e.hist.g, b: e.hist.b, stats: e.hist.stats };
+  const p = {
+    id: uid(), batch: -1, fromHistory: true, historyId: e.id, createdAt: e.createdAt, fileName: e.fileName, format: e.format,
+    exif: e.exif, hist, features: e.features, faces: e.faces, peopleOverride: e.peopleOverride, isEmbeddedPreview: e.isEmbeddedPreview,
+    previewUrl: e.thumb, thumbUrl: e.thumb, imageBase64: null, imageBlob: null,
+    result: { ...e.result, rec: validateRecommendation(e.result.raw), applied: [] },
+  };
+  state.photos.push(p);
+  regroupSeries();
+  if (e.feedback?.length) state.feedback.set(p.id, e.feedback.slice());
+  setActive(p.id);
+  // Rebuild applied-feedback labels for the chips.
+  if (p.result.source === "Built-in" && e.feedback?.length) runBuiltIn();
 }

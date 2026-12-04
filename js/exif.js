@@ -76,6 +76,18 @@ export function readSafeExif(reader) {
     out.lens = lensMake && !lensModel.toLowerCase().startsWith(lensMake.toLowerCase()) ? `${lensMake} ${lensModel}` : lensModel;
     out.lensKnown = true;
   }
+  // Capture time: used only inside the browser (sun position). Never part of exifForApi().
+  const dto = reader.get(exif, TAGS.DateTimeOriginal);
+  const m = typeof dto === "string" && dto.match(/^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2})/);
+  if (m) {
+    const off = reader.get(exif, TAGS.OffsetTimeOriginal);
+    const om = typeof off === "string" && off.match(/^([+-])(\d{2}):(\d{2})/);
+    out.captureTime = {
+      year: +m[1], month: +m[2], day: +m[3], hour: +m[4], minute: +m[5],
+      offsetMin: om ? (om[1] === "-" ? -1 : 1) * (+om[2] * 60 + +om[3]) : null,
+    };
+  }
+  if (Array.isArray(lensSpec) && lensSpec.length === 4 && lensSpec[0]) out.lensSpecNums = lensSpec.map((x) => +(+x).toFixed(2));
   if (Array.isArray(lensSpec) && lensSpec.length === 4 && lensSpec[0]) {
     const [minF, maxF, minA, maxA] = lensSpec;
     out.lensSpec = `${minF === maxF ? minF : `${minF}-${maxF}`}mm f/${minA === maxA || !maxA ? minA : `${minA}-${maxA}`}`;

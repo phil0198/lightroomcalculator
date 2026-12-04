@@ -45,6 +45,14 @@ The "People in this photo" checkbox lets you override it if a face was missed (v
 
 What it can't do: it measures the image but doesn't recognize what's in it, so it won't suggest a crop or know an elk from a rock. Telephoto focal lengths (135mm+) are treated as likely wildlife. Use the Claude second opinion for that.
 
+## Refine, history and series
+
+- **Refine:** under the results, type what you'd change: *too warm*, *sky moodier*, *make the elk pop*, *brighter faces*, *greens look neon*, *less processed*, *a little darker*. Each request becomes a chip you can remove; "a little" and "way too" scale it. Everything (list, copied text, .xmp) updates. In Claude modes the feedback goes to Claude as a follow-up.
+- **History:** the clock icon lists every analysis saved in this browser (IndexedDB): thumbnail, settings, style, refinements. Reopen to copy again, re-download the preset, change the style or keep refining. Nothing is uploaded; delete entries or clear all anytime.
+- **Series:** drop several photos at once (or add more with **+** under the filmstrip). Photos from the same camera within 30 minutes of each other form a series. With *Match the look across this series* on, profile, white balance, color, Color Mixer, grading, presence and sharpening are shared, and exposure sliders and masks stay per photo. **Download series preset** gives just the shared look to apply to all of them in Lightroom, like Sync.
+- **Capture time:** the engine estimates how high the sun was when you shot (from the photo's time and time zone, assuming Colorado-area latitude; GPS is never read). Golden hour, low sun and blue hour keep their natural warmth or coolness instead of being "corrected", and it's shown under Taken. The time never leaves your browser.
+- **Lens knowledge:** typical vignetting, distortion, color fringing and wide-open softness for common Sony, Sigma, Tamron and Samyang E-mount lenses. You get Defringe when a fast lens was shot wide open, manual vignetting for lenses without an Adobe profile, and extra sharpening for soft corners.
+
 ## Claude.ai mode (free, optional)
 
 1. Click **Ask Claude for a second opinion** under the results, or set Settings → How to analyze → *Claude.ai*.
@@ -108,6 +116,11 @@ js/xmp.js        crs: preset writer
 js/auto/features.js  per-band color, neutrals, sky/snow/haze/foreground measurements
 js/auto/engine.js    built-in rules → Lightroom settings with reasons
 js/auto/faces.js     local face detection + per-face brightness/skin color
+js/auto/refine.js    plain-language feedback → slider changes
+js/auto/series.js    series grouping and shared look
+js/auto/sun.js       sun height from capture time
+js/auto/lenses.js    typical behavior of common E-mount lenses
+js/db.js             history in IndexedDB
 vendor/mediapipe/    MediaPipe Tasks Vision + BlazeFace full-range model (Apache-2.0)
 js/api.js        Claude call (streaming, structured output)
 ```

@@ -49,6 +49,11 @@ export function measure(img) {
   const rowY = new Float64Array(NB), rowSky = new Float64Array(NB), rowN = new Float64Array(NB);
   const colY = new Float64Array(NB), colN = new Float64Array(NB);
   const cell = Array.from({ length: GX * GY }, () => ({ y: 0, warm: 0, sat: 0, sky: 0, n: 0 }));
+  // Sky can fill the sides too (looking up at a tree or tower), so classify sky per pixel everywhere.
+  const isSky = new Uint8Array(N);
+  const nsHist = new Uint32Array(64);
+  let nsN = 0, nsSat = 0, nsDark = 0, nsLitY = 0, nsLitN = 0;
+  const colNsY = new Float64Array(NB), colNsN = new Float64Array(NB);
 
   for (let y = 0, i = 0, p = 0; y < H; y++) {
     const fy = y / H;
@@ -66,7 +71,7 @@ export function measure(img) {
       const inCenter = fx > 0.3 && fx < 0.7 && fy > 0.25 && fy < 0.75;
       if (inCenter) { center[0] += yv; center[1]++; } else { surround[0] += yv; surround[1]++; }
 
-      if (sat < 0.12 && yv > 0.3 && yv < 0.96) { neutral.n++; neutral.br += b - r; neutral.gm += g - (r + b) / 2; }
+      if (sat < 0.12 && yv > 0.4 && yv < 0.96) { neutral.n++; neutral.br += b - r; neutral.gm += g - (r + b) / 2; }
       if (sat < 0.14 && yv > 0.72) { snow.n++; snow.br += b - r; }
       const h = hueOf(r, g, b, max, d);
       // Highlight/shadow warmth, ignoring blue-sky pixels so a clear sky doesn't read as "cool light".
@@ -87,7 +92,13 @@ export function measure(img) {
       // Sky: upper half, blue/aqua and reasonably bright, or bright near-white (overcast / cloud).
       const rb = Math.min(NB - 1, Math.floor(fy * NB)), cb = Math.min(NB - 1, Math.floor(fx * NB));
       const ci = Math.min(GY - 1, Math.floor(fy * GY)) * GX + Math.min(GX - 1, Math.floor(fx * GX));
-      const skyPix = fy < 0.6 && ((d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1) || (sat < 0.1 && yv > 0.82 && fy < 0.4));
+      const skyPix = (d > 0.06 && h > 190 && h < 255 && yv > 0.25 && sat > 0.22) || (fy < 0.6 && d > 0.06 && h > 180 && h < 260 && yv > 0.3 && sat > 0.1) || (sat < 0.1 && yv > 0.82 && fy < 0.4);
+      if (skyPix) isSky[p] = 1;
+      else {
+        nsN++; nsSat += sat; nsHist[Math.min(63, Math.floor(yv * 64))]++;
+        if (yv < 0.08) nsDark++; else { nsLitY += yv; nsLitN++; }
+        colNsY[cb] += yv; colNsN[cb]++;
+      }
       rowY[rb] += yv; rowN[rb]++; if (skyPix) rowSky[rb]++;
       colY[cb] += yv; colN[cb]++;
       const C = cell[ci]; C.y += yv; C.warm += r - b; C.sat += sat; C.n++; if (skyPix) C.sky++;
@@ -104,13 +115,14 @@ export function measure(img) {
   }
 
   // Local contrast (mean |Y - 4-neighbour average|) and haze (dark channel over mid-tone blocks).
-  let lc = 0, lcN = 0;
+  let lc = 0, lcN = 0, lcNs = 0, lcNsN = 0;
   const cellLc = new Float64Array(GX * GY), cellLcN = new Float64Array(GX * GY);
   for (let y = 1; y < H - 1; y += 2) {
     for (let x = 1; x < W - 1; x += 2) {
       const p = y * W + x;
       const v = Math.abs(Y[p] - (Y[p - 1] + Y[p + 1] + Y[p - W] + Y[p + W]) / 4);
       lc += v; lcN++;
+      if (!isSky[p]) { lcNs += v; lcNsN++; }
       const ci = Math.min(GY - 1, Math.floor((y / H) * GY)) * GX + Math.min(GX - 1, Math.floor((x / W) * GX));
       cellLc[ci] += v; cellLcN[ci]++;
     }
@@ -155,8 +167,16 @@ export function measure(img) {
     y: c.y / Math.max(1, c.n), warm: c.warm / Math.max(1, c.n), sat: c.sat / Math.max(1, c.n), sky: c.sky / Math.max(1, c.n),
     lc: cellLc[i] / Math.max(1, cellLcN[i]),
   }));
+  const nsPct = (q) => { let acc = 0; for (let i = 0; i < 64; i++) { acc += nsHist[i]; if (acc >= nsN * q) return (i + 0.5) / 64; } return 1; };
+  const nonSky = nsN > N * 0.05 ? {
+    frac: nsN / N, median: nsPct(0.5), p10: nsPct(0.1), p90: nsPct(0.9),
+    meanSat: nsSat / nsN, darkFrac: nsDark / nsN, litMean: nsLitN ? nsLitY / nsLitN : 0,
+    localContrast: lcNsN ? lcNs / lcNsN : 0,
+    // Only trust a column if most of it is land (not sky or clouds).
+    cols: Array.from(colNsY, (v, i) => (colNsN[i] > (colN[i] || 1) * 0.6 ? v / colNsN[i] : null)),
+  } : null;
   return {
-    rowsProfile, skyline, grid,
+    rowsProfile, skyline, grid, nonSky, skyAnyFrac: 1 - nsN / N,
     colsProfile: Array.from(colY, (v, i) => v / Math.max(1, colN[i])),
     W, H, N,
     meanLinear: sumLin / N,

@@ -76,6 +76,12 @@ export function presetSettings(rec) {
 
   if (rec.optics?.enableLensProfile) { a.LensProfileEnable = "1"; a.LensProfileSetup = "LensDefaults"; }
   if (rec.optics?.removeChromaticAberration) a.AutoLateralCA = "1";
+  const df = rec.optics?.defringe;
+  if (df) {
+    a.DefringePurpleAmount = String(df.purpleAmount); a.DefringePurpleHueLo = String(df.purpleHueLo); a.DefringePurpleHueHi = String(df.purpleHueHi);
+    a.DefringeGreenAmount = String(df.greenAmount); a.DefringeGreenHueLo = String(df.greenHueLo); a.DefringeGreenHueHi = String(df.greenHueHi);
+  }
+  if (rec.optics?.manualVignette) { a.VignetteAmount = sgn(rec.optics.manualVignette); a.VignetteMidpoint = "50"; }
 
   const v = rec.effects?.vignette?.full;
   if (v) {

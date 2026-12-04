@@ -45,6 +45,9 @@ export function buildSections(rec, ver = "cloud") {
     const items = [];
     if (rec.optics.enableLensProfile) items.push({ label: ver === "classic" ? "Enable Profile Corrections: On" : "Use Lens Profile: On" });
     if (rec.optics.removeChromaticAberration) items.push({ label: "Remove Chromatic Aberration: On" });
+    const df = rec.optics.defringe;
+    if (df) items.push({ label: `Defringe: Purple Amount ${df.purpleAmount} (Hue ${df.purpleHueLo}–${df.purpleHueHi}), Green Amount ${df.greenAmount} (Hue ${df.greenHueLo}–${df.greenHueHi})` });
+    if (rec.optics.manualVignette) items.push({ label: `Manual Vignetting: ${sign(rec.optics.manualVignette)} (Midpoint 50)` });
     if (items.length) items[items.length - 1].why = rec.optics.why;
     push("optics", "Optics (lens corrections)", items);
   }

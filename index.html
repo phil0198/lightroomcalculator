@@ -14,6 +14,9 @@
   <h1>Lightroom Calculator</h1>
   <span class="lr-version" id="lrVersionBadge"></span>
   <span class="build" title="Site version">__BUILD__</span>
+  <button class="icon-btn" id="historyBtn" aria-label="History" title="History">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M13 3a9 9 0 0 0-9 9H1l3.9 3.9L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A9 9 0 1 0 13 3zm-1 5v5l4.25 2.52.77-1.28-3.52-2.09V8z"/></svg>
+  </button>
   <button class="icon-btn" id="settingsBtn" aria-label="Settings" title="Settings">
     <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1L11 21h4l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
   </button>
@@ -23,15 +26,16 @@
   <!-- Left: sticky image + histogram + EXIF -->
   <aside class="viewer" id="viewer">
     <label class="dropzone" id="dropzone" tabindex="0">
-      <input type="file" id="fileInput" accept=".arw,.ARW,.srf,.sr2,.jpg,.jpeg,.png,image/jpeg,image/png,image/x-sony-arw,image/*" hidden>
+      <input type="file" id="fileInput" multiple accept=".arw,.ARW,.srf,.sr2,.jpg,.jpeg,.png,image/jpeg,image/png,image/x-sony-arw,image/*" hidden>
       <div class="dz-empty" id="dzEmpty">
-        <strong>Drop a RAW photo here</strong>
-        <span>or tap to choose a file. Sony .ARW (JPEG/PNG also work)</span>
+        <strong>Drop RAW photos here</strong>
+        <span>or tap to choose: one photo or a whole series. Sony .ARW (JPEG/PNG also work)</span>
         <small>Your file stays in this browser. Only a resized preview is sent for analysis.</small>
       </div>
       <img id="previewImg" alt="Photo preview" hidden>
       <div class="face-layer" id="faceLayer" aria-hidden="true"></div>
     </label>
+    <div class="filmstrip" id="filmstrip" hidden></div>
     <div class="banner warn" id="gammaBanner" hidden></div>
     <div class="hist-wrap" id="histWrap" hidden>
       <canvas id="histCanvas" aria-label="Histogram"></canvas>
@@ -55,6 +59,10 @@
       <label class="people-toggle" id="peopleRow" hidden>
         <input type="checkbox" id="peopleChk"> People in this photo
         <span class="people-status" id="peopleStatus"></span>
+      </label>
+      <label class="people-toggle" id="seriesRow" hidden>
+        <input type="checkbox" id="seriesChk" checked> Match the look across this series
+        <span class="people-status" id="seriesStatus"></span>
       </label>
     </div>
 
@@ -89,10 +97,27 @@
       <div class="result-actions">
         <button id="copyBtn">Copy as text</button>
         <button id="xmpBtn">Download .xmp preset</button>
+        <button id="seriesXmpBtn" hidden>Download series preset</button>
         <span class="cost" id="costLabel"></span>
       </div>
       <p class="xmp-note" id="xmpNote"></p>
       <div id="recOutput" class="rec"></div>
+      <div class="refine" id="refineBox">
+        <h3>Refine</h3>
+        <p class="hint">Tell it what to change, in your own words. Stack as many as you like; remove one with ×.</p>
+        <form class="row" id="refineForm">
+          <input type="text" id="refineInput" placeholder="e.g. too warm, sky moodier, make the elk pop" maxlength="200" autocomplete="off">
+          <button class="primary" id="refineBtn">Update</button>
+        </form>
+        <div class="chips" id="refineChips"></div>
+        <p class="hint" id="refineMsg"></p>
+        <div class="chat-refine" id="chatRefine" hidden>
+          <p>Send this follow-up in the <strong>same</strong> Claude.ai chat, then paste Claude's new reply below.</p>
+          <div class="row"><button id="copyFollowupBtn" class="primary">Copy follow-up</button></div>
+          <textarea id="chatRefineReply" rows="4" placeholder="Paste Claude's revised reply here…" spellcheck="false"></textarea>
+          <div class="row"><button id="chatRefineApplyBtn" class="primary">Show revised edits</button></div>
+        </div>
+      </div>
       <div class="second-opinion" id="secondOpinion" hidden>
         <p>Want an opinion that actually understands what's in the photo (the animal, the composition, the crop)?</p>
         <button id="askClaudeBtn">Ask Claude for a second opinion (free via Claude.ai)</button>
@@ -100,6 +125,19 @@
     </div>
   </section>
 </main>
+
+<dialog id="historyDialog" class="history">
+  <form method="dialog">
+    <div class="history-head">
+      <h2>History</h2>
+      <span class="spacer"></span>
+      <button type="button" id="clearHistoryBtn" class="danger">Clear all</button>
+      <button value="close">Close</button>
+    </div>
+    <p class="hint">Saved only in this browser. Reopen any analysis to copy it again, re-download the preset, or keep refining.</p>
+    <ul class="history-list" id="historyList"></ul>
+  </form>
+</dialog>
 
 <dialog id="settingsDialog">
   <form method="dialog" id="settingsForm">

@@ -33,6 +33,8 @@ export const TAGS = {
   LensSpecification: 0xa432,
   LensMake: 0xa433,
   LensModel: 0xa434,
+  DateTimeOriginal: 0x9003,
+  OffsetTimeOriginal: 0x9011,
 };
 
 export class TiffReader {

@@ -18,9 +18,10 @@ export function estimateCost(usage) {
 }
 
 /**
- * @param {{apiKey:string, system:string, userText:string, imageBase64:string, onProgress?:(s:string)=>void, signal?:AbortSignal}} p
+ * @param {{apiKey:string, system:string, userText:string, imageBase64:string, onProgress?:(s:string)=>void, signal?:AbortSignal,
+ *          followUps?:Array<{previous:string, feedback:string}>}} p  followUps: earlier answers + the feedback on each (refinement)
  */
-export async function analyzePhoto({ apiKey, system, userText, imageBase64, onProgress, signal }) {
+export async function analyzePhoto({ apiKey, system, userText, imageBase64, onProgress, signal, followUps = [] }) {
   if (!apiKey) throw new AnalysisError("Add your Anthropic API key in Settings first.", "no-key");
   const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true, maxRetries: 2 });
 
@@ -38,6 +39,10 @@ export async function analyzePhoto({ apiKey, system, userText, imageBase64, onPr
       ],
     }],
   };
+  for (const f of followUps) {
+    params.messages.push({ role: "assistant", content: f.previous });
+    params.messages.push({ role: "user", content: `Feedback on these recommendations: "${f.feedback}". Revise them to address it, keeping everything that was already right. Return the complete set of edits again.` });
+  }
   if (USE_REFUSAL_FALLBACK) {
     params.betas = ["server-side-fallback-2026-07-01"];
     params.fallbacks = "default";

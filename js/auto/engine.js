@@ -4,6 +4,9 @@
 // Tuned for Sony a7 III embedded previews (Creative Style "Standard" baked in) and for natural,
 // true-to-scene alpine landscapes and wildlife. Every rule writes its own "why".
 
+import { lightAt } from "./sun.js";
+import { lensInfo } from "./lenses.js";
+
 const r5 = (v) => Math.round(v / 5) * 5;
 const r50 = (v) => Math.round(v / 50) * 50;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -68,9 +71,24 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   const skyPresent = f.sky.fracOfTop > 0.35 && f.sky.frac > 0.12;
   const overcastSky = skyPresent && f.sky.sat < 0.15;
   const snowy = f.snow.frac > 0.15;
-  const golden = f.neutral.blueMinusRed < -0.03 && f.warmth.highlights > 0.12;
+  // Light from the capture time (estimated sun height; computed locally).
+  const sun = lightAt(exif.captureTime);
+  const timeTxt = exif.captureTime ? `${((exif.captureTime.hour + 11) % 12) + 1}:${String(exif.captureTime.minute).padStart(2, "0")} ${exif.captureTime.hour < 12 ? "AM" : "PM"}` : "";
+  const golden = (f.neutral.blueMinusRed < -0.03 && f.warmth.highlights > 0.12)
+    || (sun?.light === "golden" && f.warmth.highlights > 0.02)
+    || (sun?.light === "low" && f.warmth.highlights > 0.1);
+  const blueHour = sun?.light === "blue";
+  const lowSun = sun && (sun.light === "golden" || sun.light === "low");
+  const lens = lensInfo(exif);
   const greenish = (band.Green?.share || 0) + (band.Yellow?.share || 0) > 0.15;
-  const darkForeground = f.rows.bot < 0.3 && f.rows.bot < 0.65 * Math.max(f.rows.mid, 0.01);
+  const ns = f.nonSky;
+  // Looking up at a tree/tower: sky surrounds the subject. (Landscapes with a big sky stay below this.)
+  const skyDominant = (f.skyAnyFrac || 0) > 0.6;
+  // Backlit subject / silhouette: lots of near-black in the non-sky area against a bright background.
+  const silhouette = !!ns && ns.darkFrac > 0.16 && ((f.skyAnyFrac || 0) > 0.25 || ns.p90 > 0.6) && st.stdDev > 45;
+  const subjSat = ns && (f.skyAnyFrac || 0) > 0.3 ? ns.meanSat : f.meanSat;
+  const subjLc = ns ? ns.localContrast : f.localContrast * 1.6;
+  const darkForeground = !skyDominant && f.rows.bot < 0.3 && f.rows.bot < 0.65 * Math.max(f.rows.mid, 0.01);
   const faces = people?.faces || [];
   const hasPeople = faces.length > 0 || !!people?.flagged;
   const largestFace = faces.reduce((m, x) => Math.max(m, x.w), 0);
@@ -109,27 +127,32 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   }
 
   // ---------- Exposure (judged on the foreground when there's a big sky) ----------
-  const targets = { Natural: 0.46, Moody: 0.37, "Bright & Airy": 0.56, Film: 0.46, Editorial: 0.47 };
+  const targets = { Natural: 0.42, Moody: 0.34, "Bright & Airy": 0.52, Film: 0.42, Editorial: 0.43 };
   let target = targets[style] ?? 0.46;
   if (snowy) target += 0.08;
   if (intent.has("brighter")) target += 0.05;
   if (intent.has("moodier")) target -= 0.06;
-  const sceneY = skyPresent ? (f.rows.mid + f.rows.bot) / 2 : P.p50 / 255;
+  // Sky-dominated frames (looking up at a tree or tower): the sky is the main tone, so judge the whole frame
+  // and open the shaded subject with Shadows instead. Otherwise judge the land (non-sky) areas.
+  const sceneY = silhouette && ns ? ns.litMean : skyDominant ? P.p50 / 255 : ns && skyPresent ? (ns.median + ns.litMean) / 2 : skyPresent ? (f.rows.mid + f.rows.bot) / 2 : P.p50 / 255;
   // With people, judge on the faces and the scene together; the People mask does the rest.
   const subjectY = faceMean !== null ? (sceneY + faceMean) / 2 : sceneY;
-  let ev = Math.log2(lin(target) / Math.max(1e-4, lin(subjectY))) * 0.6;
+  let ev = Math.log2(lin(target) / Math.max(1e-4, lin(subjectY))) * 0.5;
   // Don't push highlights past what the RAW can recover.
   const headroom = Math.log2(lin(0.98) / Math.max(1e-4, lin(P.p99 / 255))) + 0.5;
   if (ev > 0) ev = Math.min(ev, Math.max(0, headroom));
   if (hasPeople && skyPresent && ev > 0.4) ev = 0.4; // keep the sky; faces get a local lift instead
+  // When the sky is the main tone it's usually already exposed right; only fix clear misses.
+  if (skyDominant && P.p50 > 75 && P.p50 < 180) ev = 0;
+  if (silhouette) ev = Math.min(ev, 0.3);
   // Darkening is gentler: the RAW is usually exposed to protect highlights, and the style/masks add mood.
   ev = ev < 0 ? Math.max(ev * 0.6, -0.6) : Math.min(ev, 1.5);
   if (isLog) ev *= 0.5;
   ev = Math.round(ev * 20) / 20;
   if (Math.abs(ev) >= 0.1) {
     B.add("light", "Exposure", ev, ev > 0
-      ? `The ${faceMean !== null ? "faces and foreground sit" : skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, under the ~${Math.round(target * 100)}% a ${snowy ? "snow scene" : style.toLowerCase() + " edit"} wants.`
-      : `The ${skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, brighter than a ${style.toLowerCase()} edit wants.`);
+      ? `The ${faceMean !== null ? "faces and land sit" : skyDominant ? "frame, mostly sky, sits" : skyPresent ? "land (everything but the sky) sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, under the ~${Math.round(target * 100)}% a ${snowy ? "snow scene" : style.toLowerCase() + " edit"} wants.`
+      : `The ${skyDominant ? "frame, mostly sky, sits" : skyPresent ? "land sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, brighter than a ${style.toLowerCase()} edit wants.`);
     issues.push(ev > 0 ? "the main tones are a little dark" : "the image runs a little bright");
   } else good.push("exposure is well placed");
 
@@ -152,6 +175,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   let wh = 0;
   if (clip > 0.5) wh = -Math.min(30, 10 + clip * 8);
   else if (P.p99 < 228 && clip < 0.05 && !isLog) wh = Math.max(0, Math.min(25, (235 - P.p99) * 0.5) - Math.max(0, ev) * 40);
+  if (skyDominant) wh = Math.min(wh, 10); // lifting Whites mostly brightens a deep blue sky
   if (snowy && clip < 0.3) wh += 8;
   if (style === "Bright & Airy") wh += 8;
   if (intent.has("snow")) wh += 6;
@@ -164,13 +188,20 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   const shZone = st.tonalZonesPct.shadows;
   let sh = 0;
   if (shZone > 20 && P.p5 < 35) sh = Math.min(50, (shZone - 15) * 1.1 + 8);
+  if (skyDominant && ns && ns.median < 0.25) sh = Math.max(sh, 20); // shaded subject against the sky
   if (darkForeground) sh *= 0.6; // the foreground gradient mask does part of the work
+  if (silhouette) sh = Math.min(sh, 15);
   if (style === "Moody") sh *= 0.4;
   if (style === "Bright & Airy") sh += 15;
   if (intent.has("brighter")) sh += 8;
   if (isLog) sh *= 0.5;
   sh = r5(sh);
-  if (sh) B.add("light", "Shadows", sh, `${Math.round(shZone)}% of the image is in the shadows; lifting them opens up detail. The a7 III's sensor handles this cleanly${iso > 1600 ? ", though watch noise at this ISO" : ""}.`);
+  if (sh) B.add("light", "Shadows", sh, silhouette
+    ? `Strong backlight: ${Math.round(ns.darkFrac * 100)}% of the subject is near-black. This opens it slightly but keeps the silhouette; raise Shadows toward +40 if you'd rather see detail in the dark shapes.`
+    : skyDominant && ns && ns.median < 0.25
+      ? `The subject is in shade against a bright sky (median ${Math.round(ns.median * 100)}%); Shadows opens it up without brightening the sky.`
+      : `${Math.round(shZone)}% of the image is in the shadows; lifting them opens up detail. The a7 III's sensor handles this cleanly${iso > 1600 ? ", though watch noise at this ISO" : ""}.`);
+  else if (silhouette) good.push("the dark silhouettes give strong graphic shapes");
 
   let bl = 0;
   if (P.p1 > 12 && !isLog) bl = -Math.min(18, (P.p1 - 6) * 0.8);
@@ -202,18 +233,22 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
     if (golden) {
       if (neutralBR < -0.12) { tempShift = r50((neutralBR + 0.08) * 4000); wbWhy = "Golden light is real, but the neutrals have gone orange; this cools it just enough to keep the glow believable."; }
       else good.push("the warm light is natural");
+    } else if (neutralBR > 0.035 && blueHour) {
+      good.push("the blue-hour color is natural, so it's kept");
     } else if (neutralBR > 0.035) {
       tempShift = r50((neutralBR - 0.015) * 5000);
       wbWhy = `${snowy ? "Snow and" : "Neutral areas like"} clouds lean blue (b−r ${neutralBR.toFixed(3)}); warming slightly makes whites clean without going yellow.`;
       issues.push("a slight cool cast in the whites");
     } else if (neutralBR < -0.04) {
-      tempShift = r50((neutralBR + 0.02) * 5000);
-      wbWhy = `Neutral areas lean warm/yellow (b−r ${neutralBR.toFixed(3)}); this cools them back toward white.`;
+      tempShift = r50((neutralBR + 0.02) * 5000 * (lowSun ? 0.4 : 1));
+      wbWhy = lowSun
+        ? `Neutral areas lean warm (b−r ${neutralBR.toFixed(3)}). Shot in ${sun.label}, so most of that warmth is real; this only takes the edge off.`
+        : `Neutral areas lean warm/yellow (b−r ${neutralBR.toFixed(3)}); this cools them back toward white.`;
       issues.push("a warm cast in the neutrals");
     }
     const gm = f.neutral.greenMinusMagenta;
-    if (Math.abs(gm) > 0.015) {
-      tintShift = r5(clamp(gm * 400, -20, 20));
+    if (Math.abs(gm) > 0.03 && f.neutral.frac > 0.03) {
+      tintShift = r5(clamp(gm * 400, -10, 10));
       if (Math.abs(tintShift) >= 3) wbWhy += ` Tint ${tintShift > 0 ? "toward magenta to remove a green" : "toward green to remove a magenta"} cast.`;
       else tintShift = 0;
     }
@@ -230,17 +265,17 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   // ---------- Vibrance / Saturation ----------
   let vib = 0, sat = 0;
   if (isLog) vib = 10;
-  else if (f.meanSat < 0.2) vib = 20; else if (f.meanSat < 0.3) vib = 12; else if (f.meanSat < 0.45) vib = 8; else if (f.meanSat > 0.55) sat = -5;
+  else if (subjSat < 0.2) vib = 20; else if (subjSat < 0.3) vib = 12; else if (subjSat < 0.45) vib = 8; else if (subjSat > 0.58) sat = -5;
   const styleVS = { Moody: [-5, -10], "Bright & Airy": [5, -5], Film: [5, -10], Editorial: [12, 0], Natural: [0, 0] };
   vib += styleVS[style][0]; sat += styleVS[style][1];
   if (intent.has("vibrant")) vib += 12;
   if (intent.has("softer")) vib -= 6;
   vib = r5(vib); sat = r5(sat);
-  if (vib) B.add("color", "Vibrance", vib, vib > 0 ? `Average saturation is ${Math.round(f.meanSat * 100)}%; Vibrance boosts the muted colors first and protects ones that are already strong.` : `${style} look: slightly quieter color.`);
-  if (sat) B.add("color", "Saturation", sat, f.meanSat > 0.55 && style === "Natural" ? `Colors are already strong (${Math.round(f.meanSat * 100)}% average saturation); a touch less keeps them believable.` : `${style} look.`);
+  if (vib) B.add("color", "Vibrance", vib, vib > 0 ? `Average saturation${ns && (f.skyAnyFrac || 0) > 0.3 ? " outside the sky" : ""} is ${Math.round(subjSat * 100)}%; Vibrance boosts the muted colors first and protects ones that are already strong.` : `${style} look: slightly quieter color.`);
+  if (sat) B.add("color", "Saturation", sat, subjSat > 0.58 && style === "Natural" ? `Colors are already strong (${Math.round(subjSat * 100)}% average saturation); a touch less keeps them believable.` : `${style} look.`);
 
   // ---------- Presence ----------
-  let tex = wildlife ? 10 : f.localContrast < 0.012 ? 8 : 5;
+  let tex = wildlife ? 10 : subjLc < 0.012 ? 8 : 5;
   if (style === "Bright & Airy") tex -= 8;
   if (style === "Film") tex -= 5;
   if (intent.has("detail")) tex += 8;
@@ -250,7 +285,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   if (tex) B.add("presence", "Texture", tex, tex > 0 ? (wildlife ? "Brings out fur and feather detail without the halos Clarity can cause." : "Adds fine rock, bark and foliage detail.") : "Softer, smoother look.");
 
   let cl = 0;
-  if (!wildlife) cl = f.localContrast < 0.01 ? 8 : f.localContrast < 0.014 ? 5 : 0;
+  if (!wildlife && !silhouette) cl = subjLc < 0.012 ? 8 : subjLc < 0.016 ? 5 : 0;
   const styleCl = { Moody: 10, "Bright & Airy": -8, Film: -5, Editorial: 8, Natural: 0 };
   cl += styleCl[style] || 0;
   if (intent.has("contrast")) cl += 4;
@@ -381,7 +416,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
 
   // ---------- Color grading ----------
   const grades = {
-    Natural: golden ? { w: { Highlights: [42, 8, 0], Shadows: [215, 5, 0] }, bl: 50, ba: 10, why: "Reinforces the golden light: warm highlights with a hint of cool in the shadows for separation." } : null,
+    Natural: golden ? { w: { Highlights: [42, 8, 0], Shadows: [215, 5, 0] }, bl: 50, ba: 10, why: `Reinforces the ${sun && lowSun ? `${sun.label} (shot at ${timeTxt}, sun about ${sun.elevation}° up)` : "golden light"}: warm highlights with a hint of cool in the shadows for separation.` } : null,
     Moody: { w: { Shadows: [215, 14, -5], Midtones: [205, 4, 0], Highlights: [38, 8, 0] }, bl: 60, ba: -15, why: "Cool, deep shadows against slightly warm highlights: the classic moody split." },
     "Bright & Airy": { w: { Shadows: [205, 6, 5], Midtones: [30, 3, 0], Highlights: [45, 6, 0] }, bl: 70, ba: 20, why: "Soft warm highlights and gently cool, lifted shadows." },
     Film: { w: { Shadows: [195, 12, 5], Midtones: [35, 5, 0], Highlights: [48, 12, 0] }, bl: 75, ba: 5, why: "Teal-leaning shadows and creamy warm highlights, like color negative film." },
@@ -507,11 +542,11 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
       why: `The top of the frame is much brighter than the middle (${pct(f.rows.top)} vs ${pct(f.rows.mid)}) and pulls the eye out of the picture.` } });
   }
   // Uneven light left vs right.
-  const cols = f.colsProfile || [];
+  const cols = ns?.cols || [];
   if (cols.length) {
-    const avg = (a, b) => cols.slice(a, b).reduce((x, y) => x + y, 0) / (b - a);
+    const avg = (a, b) => { const v = cols.slice(a, b).filter((x) => x !== null); return v.length >= 3 ? v.reduce((x, y) => x + y, 0) / v.length : null; };
     const L = avg(0, 6), R = avg(cols.length - 6, cols.length);
-    if (Math.abs(L - R) > 0.12) {
+    if (L !== null && R !== null && Math.abs(L - R) > 0.12 && !silhouette) {
       const side = L > R ? "left" : "right";
       extra.push({ pri: 2, m: { name: `Bright ${side} side`, type: "Linear Gradient", invert: false, instructions: `Drag from the ${side} edge toward the center, ending about a third of the way across.`,
         adjustments: [{ slider: "Exposure", value: -Math.round(clamp(Math.abs(L - R) * 1.5, 0.15, 0.5) * 20) / 20 }, { slider: "Highlights", value: -15 }],
@@ -539,10 +574,10 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   // Edges brighter than the center: custom vignette with an inverted radial (better than post-crop vignette).
   if (grid.length === 24) {
     const at = (gx, gy) => grid[gy * 6 + gx];
-    const corners = skyPresent ? [at(0, 3), at(5, 3)] : [at(0, 0), at(5, 0), at(0, 3), at(5, 3)];
+    const corners = [at(0, 0), at(5, 0), at(0, 3), at(5, 3)].filter((c) => c.sky < 0.3);
     const centerY = [at(2, 1), at(3, 1), at(2, 2), at(3, 2)].reduce((a, c) => a + c.y, 0) / 4;
     const cornerY = corners.reduce((a, c) => a + c.y, 0) / corners.length;
-    if (cornerY - centerY > 0.08 && !faces.length) {
+    if (corners.length >= 2 && cornerY - centerY > 0.08 && !faces.length && !silhouette) {
       extra.push({ pri: 3, m: { name: "Edges", type: "Radial Gradient", invert: true, instructions: "Draw an oval covering most of the frame, Feather 100, and tick Invert so only the edges and corners change.",
         adjustments: [{ slider: "Exposure", value: -0.2 }, { slider: "Highlights", value: -10 }],
         why: `The ${skyPresent ? "lower corners" : "corners"} are brighter than the center (${pct(cornerY)} vs ${pct(centerY)}); a shaped vignette keeps attention in the middle more naturally than the Effects vignette.` } });
@@ -576,17 +611,38 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   else if (iso <= 3200) { detail.noiseReduction.luminance = 18; detail.sharpening.masking = 50; why += "moderate noise reduction; higher Masking keeps sharpening off smooth areas."; }
   else { detail.useDenoise = true; detail.denoiseAmount = iso >= 12800 ? 65 : iso > 6400 ? 55 : 45; detail.sharpening.masking = 50; why += "AI Denoise does a much better job than the manual sliders at this ISO."; }
   if (!detail.useDenoise && lifted >= 35 && iso >= 1600) { detail.useDenoise = true; detail.denoiseAmount = 40; why += " Shadows are lifted a lot, so Denoise is worth it."; }
+  if (lens.soft && lens.wideOpen && !hasPeople) {
+    detail.sharpening.amount += 10; detail.sharpening.detail += 5;
+    why += ` ${(lens.note || `${lens.name} is a bit soft wide open`).replace(/\.$/, "")}; a little extra sharpening compensates.`;
+  }
   if (wildlife) why += " Sharpening Masking keeps the out-of-focus background smooth while fur gets the detail.";
   if (isWide && !wildlife && !hasPeople) why += " A smaller radius suits fine landscape detail.";
   if (hasPeople) why += " Higher Masking keeps sharpening off skin so it doesn't look gritty.";
   detail.why = why;
 
   // ---------- Optics ----------
-  const optics = { enableLensProfile: !!exif.lensKnown, removeChromaticAberration: true, why: "" };
+  const optics = { enableLensProfile: !!exif.lensKnown && lens.profile, removeChromaticAberration: true, why: "" };
   const fnum = exif.fNumber;
-  optics.why = exif.lensKnown
-    ? `Corrects ${exif.lens}'s distortion and vignetting${fnum && fnum <= 2.8 ? ` (strongest wide open at f/${fnum})` : ""}, and removes color fringing on high-contrast edges like ridgelines and branches.`
-    : "Removes color fringing on high-contrast edges. The lens wasn't identified, so choose its profile by hand if Lightroom has one.";
+  const bits = [];
+  if (lens.known) {
+    bits.push(`${lens.name}: typically about ${lens.vig} stop${lens.vig === 1 ? "" : "s"} of corner darkening wide open${lens.dist ? ` and ${lens.dist}` : ""}.`);
+    if (lens.wideOpen) bits.push(`You shot wide open (f/${fnum}), where the profile does the most work.`);
+    if (lens.ca !== "low") bits.push(`Lateral color fringing is ${lens.ca}; Remove Chromatic Aberration handles it.`);
+  } else if (exif.lensKnown) {
+    bits.push(`Corrects ${exif.lens}'s distortion and vignetting${fnum && fnum <= 2.8 ? ` (strongest wide open at f/${fnum})` : ""}, and removes color fringing on high-contrast edges.`);
+  } else {
+    bits.push("The lens wasn't identified (manual or adapted), so there's no automatic profile; manual vignetting correction is suggested instead, and you can pick a profile by hand if Lightroom has one.");
+  }
+  // Purple/green fringing on out-of-focus edges with fast glass wide open.
+  if (lens.loca && lens.wideOpen && lens.maxAperture && lens.maxAperture <= 2.8) {
+    optics.defringe = { purpleAmount: lens.fast ? 4 : 2, purpleHueLo: 30, purpleHueHi: 70, greenAmount: lens.fast ? 2 : 1, greenHueLo: 40, greenHueHi: 60 };
+    bits.push(`Fast glass wide open shows purple/green fringes on bright out-of-focus edges (branches against sky, specular highlights); Defringe cleans them up. Raise Purple Amount if you still see fringes at 100%.`);
+  }
+  if (!exif.lensKnown || !lens.profile) {
+    optics.manualVignette = Math.round(clamp(lens.vig * 15, 10, 40));
+    bits.push(`Manual Vignetting +${optics.manualVignette} brightens the corners the lens darkens.`);
+  }
+  optics.why = bits.join(" ");
 
   // ---------- Effects ----------
   const effects = { vignette: { amount: 0, midpoint: 50, feather: 50, roundness: 0, highlights: 0 }, grain: { amount: 0, size: 25, roughness: 50 }, why: "" };
@@ -600,12 +656,14 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "", people
   // ---------- Diagnosis ----------
   const goodTxt = good.length ? `${cap(good.slice(0, 2).join(" and "))}.` : "Solid starting file with recoverable tones.";
   const issueTxt = issues.length ? `What holds it back: ${issues.slice(0, 3).join(", ")}.` : "Nothing major holds it back; the edits below are refinements.";
+  const sunTxt = sun ? `Shot at ${timeTxt} in ${sun.label} (sun about ${sun.elevation}° up, estimated). ` : "";
   const peopleTxt = faces.length ? `${faces.length} ${faces.length === 1 ? "person" : "people"} detected; their faces get their own masks. ` : hasPeople ? "Treated as a photo with people. " : "";
   const intentTxt = intent.size ? ` Your request was applied (${[...intent].filter((k) => k !== "skyMoody").join(", ")}).` : "";
-  const diagnosis = `${peopleTxt}${goodTxt} ${issueTxt}${isLog ? ` Shot in ${exif.pictureProfile}: the preview is flat by design, so tone moves are kept moderate.` : ""}${intentTxt}`;
+  const diagnosis = `${sunTxt}${peopleTxt}${goodTxt} ${issueTxt}${isLog ? ` Shot in ${exif.pictureProfile}: the preview is flat by design, so tone moves are kept moderate.` : ""}${intentTxt}`;
 
   const notes = [];
   if (isWide && skyPresent) notes.push("Check the horizon with the Straighten tool (Crop & Rotate) and use Upright › Level if it's tilted.");
+  if (sun?.light === "high" && st.stdDev > 65) notes.push("High midday sun makes hard shadows; if they distract, a soft Brush with Shadows +20 works better than more global Shadows.");
   if (iso >= 3200 && detail.useDenoise) notes.push("Run Denoise before other detail work; it creates the cleanest base.");
   notes.push("These are built-in estimates from the image's measurements; fine-tune by eye, especially masks.");
 
