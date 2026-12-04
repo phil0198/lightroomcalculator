@@ -15,6 +15,7 @@ const INTENT_RULES = [
   { key: "moodier", re: /\b(mood|moody|moodier|dark|darker|dramatic|drama|stormy)\b/i },
   { key: "brighter", re: /\b(bright|brighter|airy|light|lighter|lift)\b/i },
   { key: "contrast", re: /\b(contrast|punch|punchy|bold)\b/i },
+  { key: "people", re: /\b(people|person|face|faces|portrait|family|couple|kids?|children|wife|husband|friends?|mom|dad|me|us|them|skin)\b/i },
   { key: "pop", re: /\b(pop|stand out|separate|subject|elk|deer|moose|bighorn|sheep|goat|pika|marmot|bird|eagle|hawk|owl|ptarmigan|fox|bear|coyote|wolf|animal|wildlife)\b/i },
   { key: "sky", re: /\bsky|skies|clouds?\b/i },
   { key: "softer", re: /\b(soft|softer|subtle|muted|matte|gentle|dreamy)\b/i },
@@ -52,8 +53,9 @@ class Builder {
  * @param {object} exif safe EXIF
  * @param {string} style Natural | Moody | Bright & Airy | Film | Editorial
  * @param {string} intentText free text
+ * @param {{faces:Array, flagged:boolean}|null} people faces from measureFaces(), or flagged=true when the user ticks "people" with no detections
  */
-export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
+export function autoEdit(f, st, exif, style = "Natural", intentText = "", people = null) {
   const intent = parseIntent(intentText);
   const B = new Builder();
   const iso = exif.iso || 100;
@@ -69,7 +71,15 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   const golden = f.neutral.blueMinusRed < -0.03 && f.warmth.highlights > 0.12;
   const greenish = (band.Green?.share || 0) + (band.Yellow?.share || 0) > 0.15;
   const darkForeground = f.rows.bot < 0.3 && f.rows.bot < 0.65 * Math.max(f.rows.mid, 0.01);
-  const wildlife = isTele || intent.has("pop");
+  const faces = people?.faces || [];
+  const hasPeople = faces.length > 0 || !!people?.flagged;
+  const largestFace = faces.reduce((m, x) => Math.max(m, x.w), 0);
+  const closePortrait = largestFace > 0.18;
+  const faceMean = faces.length ? faces.reduce((a, x) => a + x.luma * x.area, 0) / faces.reduce((a, x) => a + x.area, 0) : null;
+  const faceHue = faces.length ? faces.reduce((a, x) => a + x.hue * x.area, 0) / faces.reduce((a, x) => a + x.area, 0) : null;
+  const faceSat = faces.length ? faces.reduce((a, x) => a + x.sat * x.area, 0) / faces.reduce((a, x) => a + x.area, 0) : null;
+  const ruddySkin = faceHue !== null && (faceHue < 10 || faceHue > 345) && faceSat > 0.3;
+  const wildlife = !hasPeople && (isTele || intent.has("pop"));
   const issues = [], good = [];
 
   // ---------- Profile ----------
@@ -77,6 +87,9 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   if (isLog) {
     profile.why = `The RAW isn't affected by ${exif.pictureProfile}, so start from a normal-contrast profile instead of fighting the flat preview.`;
     profile.alternative = "Camera Standard";
+  } else if (hasPeople && closePortrait && style !== "Film") {
+    profile.name = "Adobe Portrait"; profile.alternative = "Adobe Color";
+    profile.why = "Adobe Portrait renders skin smoother and more naturally, with gentler contrast on faces.";
   } else if (style === "Film") {
     profile.name = "Adobe Neutral"; profile.alternative = "Camera Neutral";
     profile.why = "A flatter base leaves room for the film-style curve and color grading without clipping color.";
@@ -87,6 +100,9 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   } else if (style === "Bright & Airy") {
     profile.alternative = "Adobe Portrait";
     profile.why = "Adobe Color keeps whites clean; Adobe Portrait is a softer alternative for pastel tones.";
+  } else if (hasPeople) {
+    profile.alternative = "Adobe Portrait";
+    profile.why = "Adobe Color handles both the people and the landscape well; Adobe Portrait is gentler on skin if the people matter most.";
   } else {
     profile.alternative = exif.creativeStyle && exif.creativeStyle !== "Standard" ? `Camera ${exif.creativeStyle}` : skyPresent && greenish ? "Adobe Landscape" : "Camera Standard";
     profile.why = `Neutral, true-to-scene starting point. ${profile.alternative === "Camera Standard" ? "Camera Standard matches the in-camera look you saw on the back of the a7 III." : `${profile.alternative} adds a little more punch to sky and foliage.`}`;
@@ -98,18 +114,21 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   if (snowy) target += 0.08;
   if (intent.has("brighter")) target += 0.05;
   if (intent.has("moodier")) target -= 0.06;
-  const subjectY = skyPresent ? (f.rows.mid + f.rows.bot) / 2 : P.p50 / 255;
+  const sceneY = skyPresent ? (f.rows.mid + f.rows.bot) / 2 : P.p50 / 255;
+  // With people, judge on the faces and the scene together; the People mask does the rest.
+  const subjectY = faceMean !== null ? (sceneY + faceMean) / 2 : sceneY;
   let ev = Math.log2(lin(target) / Math.max(1e-4, lin(subjectY))) * 0.6;
   // Don't push highlights past what the RAW can recover.
   const headroom = Math.log2(lin(0.98) / Math.max(1e-4, lin(P.p99 / 255))) + 0.5;
   if (ev > 0) ev = Math.min(ev, Math.max(0, headroom));
+  if (hasPeople && skyPresent && ev > 0.4) ev = 0.4; // keep the sky; faces get a local lift instead
   // Darkening is gentler: the RAW is usually exposed to protect highlights, and the style/masks add mood.
   ev = ev < 0 ? Math.max(ev * 0.6, -0.6) : Math.min(ev, 1.5);
   if (isLog) ev *= 0.5;
   ev = Math.round(ev * 20) / 20;
   if (Math.abs(ev) >= 0.1) {
     B.add("light", "Exposure", ev, ev > 0
-      ? `The ${skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, under the ~${Math.round(target * 100)}% a ${snowy ? "snow scene" : style.toLowerCase() + " edit"} wants.`
+      ? `The ${faceMean !== null ? "faces and foreground sit" : skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, under the ~${Math.round(target * 100)}% a ${snowy ? "snow scene" : style.toLowerCase() + " edit"} wants.`
       : `The ${skyPresent ? "foreground sits" : "midtones sit"} at ${Math.round(subjectY * 100)}% brightness, brighter than a ${style.toLowerCase()} edit wants.`);
     issues.push(ev > 0 ? "the main tones are a little dark" : "the image runs a little bright");
   } else good.push("exposure is well placed");
@@ -226,6 +245,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   if (style === "Film") tex -= 5;
   if (intent.has("detail")) tex += 8;
   if (intent.has("softer")) tex -= 5;
+  if (hasPeople && closePortrait) tex = Math.min(tex, 0);
   tex = r5(tex);
   if (tex) B.add("presence", "Texture", tex, tex > 0 ? (wildlife ? "Brings out fur and feather detail without the halos Clarity can cause." : "Adds fine rock, bark and foliage detail.") : "Softer, smoother look.");
 
@@ -235,7 +255,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   cl += styleCl[style] || 0;
   if (intent.has("contrast")) cl += 4;
   if (intent.has("softer")) cl -= 5;
-  cl = r5(clamp(cl, -20, style === "Natural" ? 10 : 20));
+  cl = r5(clamp(cl, -20, hasPeople ? (closePortrait ? 0 : 5) : style === "Natural" ? 10 : 20));
   if (cl) B.add("presence", "Clarity", cl, cl > 0 ? "A little midtone punch for the terrain, kept low to avoid an HDR look." : "Softens midtone contrast for a gentler feel.");
 
   let dh = 0;
@@ -344,6 +364,13 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
       mx(name, "saturation", snowy ? -15 : -10, why);
     }
   }
+  if (hasPeople) {
+    // Skin lives in the Red/Orange bands: keep global changes there small; skin is handled in the People mask.
+    for (const c of ["Red", "Orange"]) {
+      const m = mix.get(c);
+      if (m) { m.hue = clamp(m.hue, -3, 3); m.saturation = clamp(m.saturation, -5, 5); m.luminance = clamp(m.luminance, -5, 5); m.whys.push("Kept small to protect skin tones."); }
+    }
+  }
   for (const m of mix.values()) { m.hue = clamp(m.hue, -20, 20); m.saturation = clamp(m.saturation, -30, 25); m.luminance = clamp(m.luminance, -25, 20); }
   const colorMixer = [...mix.values()].map((m) => ({ color: m.color, hue: r5(m.hue) || 0, saturation: r5(m.saturation) || 0, luminance: r5(m.luminance) || 0, why: m.whys.join(" ") }));
   // Round-to-5 can zero out small hue nudges; keep the raw value if it was ≥3.
@@ -401,6 +428,49 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
       why: `The bottom third is much darker (${Math.round(f.rows.bot * 100)}% vs ${Math.round(f.rows.mid * 100)}% in the middle); lifting it locally keeps the sky untouched.` });
     issues.push("the foreground falls into shadow");
   }
+  if (hasPeople) {
+    const wantMore = intent.has("people") || intent.has("pop");
+    const ref = Math.max(f.rows.mid, sceneY); // sunlit scene the faces are compared against
+    const skinAdj = [{ slider: "Texture", value: closePortrait ? -15 : -10 }];
+    if (ruddySkin) { skinAdj.push({ slider: "Saturation", value: -8 }, { slider: "Hue", value: 4 }); }
+    const skinWhy = `${ruddySkin ? `Skin reads red (hue ${Math.round(faceHue)}°, usually 15–25°), common in open shade and with Sony's Standard color; a small Hue shift and less saturation make it more natural. ` : ""}Negative Texture smooths skin without blurring the landscape.`;
+    const liftFor = (y) => {
+      const after = Math.min(0.95, y * 2 ** (Math.max(0, ev) * 0.8));
+      let e = Math.log2(lin(ref * 0.98) / Math.max(1e-4, lin(after))) * 0.7;
+      if (wantMore) e += 0.1;
+      return Math.round(clamp(e, 0, 0.6) * 20) / 20;
+    };
+    const instr = "Masking › People › pick the person › tick Face Skin and Body Skin (Lightroom finds each person).";
+    if (faces.length >= 2 && Math.max(...faces.map((x) => x.luma)) - Math.min(...faces.map((x) => x.luma)) > 0.07) {
+      const sorted = [...faces].sort((a, b) => a.cx - b.cx);
+      sorted.forEach((fc, i) => {
+        const pos = sorted.length === 2 ? (i === 0 ? "left" : "right") : i === 0 ? "left" : i === sorted.length - 1 ? "right" : "center";
+        const e = liftFor(fc.luma);
+        const adj = [...(e >= 0.1 ? [{ slider: "Exposure", value: e }, { slider: "Shadows", value: 10 }] : []), ...skinAdj];
+        masks.push({ name: `Person on the ${pos}`, type: "People", invert: false, instructions: instr,
+          adjustments: adj, why: `This face measures ${Math.round(fc.luma * 100)}% brightness vs ${Math.round(ref * 100)}% for the sunlit scene${e >= 0.1 ? "; a separate mask lets you match it to the others" : ""}. ${skinWhy}` });
+      });
+    } else {
+      const e = faceMean !== null ? liftFor(faceMean) : wantMore ? 0.15 : 0.1;
+      const adj = [...(e >= 0.1 ? [{ slider: "Exposure", value: e }, { slider: "Shadows", value: 10 }] : []), ...skinAdj];
+      masks.push({ name: faces.length > 1 ? "All people" : "Person", type: "People", invert: false, instructions: faces.length > 1 ? `${instr} Select everyone in the same mask.` : instr,
+        adjustments: adj, why: `${faceMean !== null ? `Faces measure ${Math.round(faceMean * 100)}% brightness vs ${Math.round(ref * 100)}% for the sunlit scene. ` : ""}${skinWhy}` });
+    }
+    if (faceMean !== null && faceMean < ref * 0.9) issues.push(`the faces are darker than the scene (${Math.round(faceMean * 100)}% vs ${Math.round(ref * 100)}%)`);
+    if (ruddySkin) issues.push("skin tones lean red");
+    if (closePortrait) {
+      masks.push({ name: "Eyes", type: "People", invert: false, instructions: "Same People mask, but tick Iris and Pupil only. Skip it if they're wearing sunglasses.",
+        adjustments: [{ slider: "Exposure", value: 0.15 }, { slider: "Clarity", value: 10 }, { slider: "Saturation", value: 10 }],
+        why: "A little light and crispness in the eyes is what makes a portrait feel sharp." });
+      masks.push({ name: "Background", type: "Background", invert: false, instructions: "",
+        adjustments: [{ slider: "Exposure", value: -0.1 }, { slider: "Texture", value: -10 }],
+        why: "Quieting the background keeps attention on the faces." });
+    } else if (faceMean !== null && faceMean < ref * 0.8) {
+      masks.push({ name: "Shaded eyes", type: "Brush", invert: false, instructions: "Brush lightly over eyes shaded by hat brims (skip sunglasses), Feather 100, Flow 50.",
+        adjustments: [{ slider: "Exposure", value: 0.2 }, { slider: "Shadows", value: 15 }],
+        why: "Hats put the eyes in deep shade; a soft local lift opens them up without flattening the face." });
+    }
+  }
   if (wildlife) {
     const strong = intent.has("pop");
     masks.push({ name: "Subject", type: "Subject", invert: false, instructions: isTele ? "Lightroom should pick out the animal; add with Brush if it misses antlers or horns." : "Check that it picked the right subject.",
@@ -420,6 +490,7 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   const lifted = Math.max(0, sh) + (darkForeground ? 20 : 0);
   const detail = { sharpening: { amount: 40, radius: 1.0, detail: 25, masking: 25 }, noiseReduction: { luminance: 0, detail: 50, contrast: 0, color: 25 }, useDenoise: false, denoiseAmount: 50, why: "" };
   if (wildlife) detail.sharpening = { amount: 50, radius: 1.0, detail: 30, masking: 40 };
+  else if (hasPeople) detail.sharpening = { amount: 40, radius: 1.0, detail: 25, masking: closePortrait ? 70 : 50 };
   else if (isWide) detail.sharpening = { amount: 40, radius: 0.8, detail: 35, masking: 20 };
   let why = `ISO ${iso} on the a7 III's full-frame sensor: `;
   if (iso <= 400) why += "essentially clean, so no luminance noise reduction is needed.";
@@ -428,7 +499,8 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
   else { detail.useDenoise = true; detail.denoiseAmount = iso >= 12800 ? 65 : iso > 6400 ? 55 : 45; detail.sharpening.masking = 50; why += "AI Denoise does a much better job than the manual sliders at this ISO."; }
   if (!detail.useDenoise && lifted >= 35 && iso >= 1600) { detail.useDenoise = true; detail.denoiseAmount = 40; why += " Shadows are lifted a lot, so Denoise is worth it."; }
   if (wildlife) why += " Sharpening Masking keeps the out-of-focus background smooth while fur gets the detail.";
-  if (isWide && !wildlife) why += " A smaller radius suits fine landscape detail.";
+  if (isWide && !wildlife && !hasPeople) why += " A smaller radius suits fine landscape detail.";
+  if (hasPeople) why += " Higher Masking keeps sharpening off skin so it doesn't look gritty.";
   detail.why = why;
 
   // ---------- Optics ----------
@@ -440,18 +512,19 @@ export function autoEdit(f, st, exif, style = "Natural", intentText = "") {
 
   // ---------- Effects ----------
   const effects = { vignette: { amount: 0, midpoint: 50, feather: 50, roundness: 0, highlights: 0 }, grain: { amount: 0, size: 25, roughness: 50 }, why: "" };
-  const vig = { Moody: -15, Film: -10, Editorial: -6, "Bright & Airy": 0, Natural: wildlife ? -8 : 0 }[style];
+  const vig = { Moody: -15, Film: -10, Editorial: -6, "Bright & Airy": 0, Natural: wildlife || closePortrait ? -8 : 0 }[style];
   if (vig) { effects.vignette = { amount: vig, midpoint: 40, feather: 70, roundness: 0, highlights: 0 }; }
   if (style === "Film") effects.grain = { amount: 18, size: 25, roughness: 50 };
-  if (vig || style === "Film") effects.why = style === "Film" ? "A soft vignette and fine grain complete the film look." : wildlife && style === "Natural" ? "A barely-there post-crop vignette nudges attention toward the animal." : `${style} look.`;
+  if (vig || style === "Film") effects.why = style === "Film" ? "A soft vignette and fine grain complete the film look." : wildlife && style === "Natural" ? `A barely-there post-crop vignette nudges attention toward the ${closePortrait ? "face" : "animal"}.` : `${style} look.`;
 
   if (skyPresent && f.sky.sat > 0.45 && f.sky.y > 0.35) good.push("the sky has rich, deep color");
   if (st.shadowClipPct < 0.1 && P.p1 < 20) good.push("shadows hold detail");
   // ---------- Diagnosis ----------
   const goodTxt = good.length ? `${cap(good.slice(0, 2).join(" and "))}.` : "Solid starting file with recoverable tones.";
   const issueTxt = issues.length ? `What holds it back: ${issues.slice(0, 3).join(", ")}.` : "Nothing major holds it back; the edits below are refinements.";
+  const peopleTxt = faces.length ? `${faces.length} ${faces.length === 1 ? "person" : "people"} detected; their faces get their own masks. ` : hasPeople ? "Treated as a photo with people. " : "";
   const intentTxt = intent.size ? ` Your request was applied (${[...intent].filter((k) => k !== "skyMoody").join(", ")}).` : "";
-  const diagnosis = `${goodTxt} ${issueTxt}${isLog ? ` Shot in ${exif.pictureProfile}: the preview is flat by design, so tone moves are kept moderate.` : ""}${intentTxt}`;
+  const diagnosis = `${peopleTxt}${goodTxt} ${issueTxt}${isLog ? ` Shot in ${exif.pictureProfile}: the preview is flat by design, so tone moves are kept moderate.` : ""}${intentTxt}`;
 
   const notes = [];
   if (isWide && skyPresent) notes.push("Check the horizon with the Straighten tool (Crop & Rotate) and use Upright › Level if it's tilted.");

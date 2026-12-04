@@ -12,6 +12,7 @@ import { buildXmp, presetSettings } from "./xmp.js";
 import { buildChatPrompt, parseChatReply } from "./chat.js";
 import { measure, downsampleImageData } from "./auto/features.js";
 import { autoEdit } from "./auto/engine.js";
+import { detectFaces, measureFaces } from "./auto/faces.js";
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -25,6 +26,7 @@ const el = {
   badge: $("lrVersionBadge"), modeSelect: $("modeSelect"), apiKeyRow: $("apiKeyRow"),
   manual: $("manual"), copyImgBtn: $("copyImgBtn"), dlImgBtn: $("dlImgBtn"), copyPromptBtn: $("copyPromptBtn"),
   replyInput: $("replyInput"), parseReplyBtn: $("parseReplyBtn"), secondOpinion: $("secondOpinion"), askClaudeBtn: $("askClaudeBtn"),
+  faceLayer: $("faceLayer"), peopleRow: $("peopleRow"), peopleChk: $("peopleChk"), peopleStatus: $("peopleStatus"),
 };
 
 /** Current photo + last analysis. */
@@ -121,6 +123,8 @@ async function handleFile(file) {
   el.results.hidden = true;
   el.manual.hidden = true;
   el.replyInput.value = "";
+  el.peopleRow.hidden = true;
+  el.faceLayer.innerHTML = "";
   el.gammaBanner.hidden = true;
   state.result = null;
   state.photo = null;
@@ -152,6 +156,8 @@ async function handleFile(file) {
     state.photo = {
       fileName: file.name, format: ex.format, exif, hist, imageBase64, gammaWarning, sendCanvas,
       features: measure(downsampleImageData(full, 512)),
+      small: downsampleImageData(full, 512),
+      faces: null, facesPromise: null,
       sentSize: `${sendCanvas.width}×${sendCanvas.height}`, previewSize: `${full.width}×${full.height}`,
       isEmbeddedPreview: ex.isEmbeddedPreview,
     };
@@ -167,12 +173,56 @@ async function handleFile(file) {
     }
     el.analyzeBtn.disabled = false;
     setTimeout(() => { el.progress.hidden = true; }, 900);
+    startFaceDetection(state.photo, full);
   } catch (e) {
     console.error(e);
     el.progress.hidden = true;
     if (e instanceof ExtractError) showError(e.message);
     else showError(`Couldn't process ${file.name}: ${e.message}`);
   }
+}
+
+// ---------- people ----------
+function startFaceDetection(photo, canvas) {
+  el.peopleRow.hidden = false;
+  el.peopleChk.checked = false;
+  el.peopleStatus.textContent = "· looking for people…";
+  drawFaceBoxes([]);
+  photo.facesPromise = detectFaces(canvas)
+    .then((boxes) => {
+      if (state.photo !== photo) return;
+      photo.faces = measureFaces(photo.small, boxes);
+      const n = photo.faces.length;
+      el.peopleChk.checked = n > 0;
+      el.peopleStatus.textContent = n ? `· ${n} ${n === 1 ? "face" : "faces"} found (outlined)` : "· none found. Tick this if there are people";
+      drawFaceBoxes(photo.faces);
+      if (state.result?.source === "Built-in") runBuiltIn();
+    })
+    .catch((e) => {
+      console.warn("Face detection unavailable", e);
+      if (state.photo !== photo) return;
+      photo.faces = [];
+      el.peopleStatus.textContent = "· couldn't run face detection here. Tick this if there are people";
+    });
+}
+function drawFaceBoxes(faces) {
+  const img = el.img;
+  el.faceLayer.innerHTML = "";
+  if (!faces.length || img.hidden) return;
+  Object.assign(el.faceLayer.style, { left: `${img.offsetLeft}px`, top: `${img.offsetTop}px`, width: `${img.clientWidth}px`, height: `${img.clientHeight}px` });
+  for (const f of faces) {
+    const d = document.createElement("div");
+    d.className = "face-box";
+    Object.assign(d.style, { left: `${f.x * 100}%`, top: `${f.y * 100}%`, width: `${f.w * 100}%`, height: `${f.h * 100}%` });
+    el.faceLayer.append(d);
+  }
+}
+window.addEventListener("resize", () => { if (state.photo?.faces) drawFaceBoxes(state.photo.faces); });
+el.img.addEventListener("load", () => { if (state.photo?.faces) drawFaceBoxes(state.photo.faces); });
+el.peopleChk.addEventListener("change", () => { if (state.result?.source === "Built-in") runBuiltIn(); });
+function peopleInput() {
+  if (!el.peopleChk.checked) return null;
+  return { faces: state.photo?.faces || [], flagged: true };
 }
 
 function renderExif(e, ex) {
@@ -229,7 +279,16 @@ function buildRequestText(style, intent) {
 async function runAnalysis() {
   if (!state.photo || state.busy) return;
   const engine = getPrefs().engine;
-  if (engine === "auto") { runBuiltIn(); return; }
+  if (engine === "auto") {
+    // Give face detection a moment to finish (first run downloads the detector).
+    if (state.photo.faces === null && state.photo.facesPromise) {
+      el.analyzeBtn.textContent = "Looking for people…";
+      await Promise.race([state.photo.facesPromise, new Promise((r) => setTimeout(r, 15000))]);
+      refreshPrefsUI();
+    }
+    runBuiltIn();
+    return;
+  }
   if (engine !== "api") { showManual(); return; }
   const apiKey = getApiKey();
   if (!apiKey) { showError("Add your Anthropic API key in Settings first.", { action: "Open settings", onAction: openSettings }); return; }
@@ -280,7 +339,7 @@ function runBuiltIn() {
   const p = state.photo;
   const style = el.styleSelect.value, intent = el.intent.value.trim();
   try {
-    const raw = autoEdit(p.features, p.hist.stats, p.exif, style, intent);
+    const raw = autoEdit(p.features, p.hist.stats, p.exif, style, intent, peopleInput());
     const rec = validateRecommendation(raw);
     state.result = { rec, raw, cost: null, source: "Built-in", style, intent, lrVersion: getPrefs().lrVersion };
     el.manual.hidden = true;

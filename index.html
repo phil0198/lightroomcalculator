@@ -30,6 +30,7 @@
         <small>Your file stays in this browser. Only a resized preview is sent for analysis.</small>
       </div>
       <img id="previewImg" alt="Photo preview" hidden>
+      <div class="face-layer" id="faceLayer" aria-hidden="true"></div>
     </label>
     <div class="banner warn" id="gammaBanner" hidden></div>
     <div class="hist-wrap" id="histWrap" hidden>
@@ -51,6 +52,10 @@
         <input type="text" id="intentInput" placeholder="e.g. make the elk pop, warmer golden-hour feel" maxlength="300">
       </label>
       <button class="primary" id="analyzeBtn" disabled>Analyze</button>
+      <label class="people-toggle" id="peopleRow" hidden>
+        <input type="checkbox" id="peopleChk"> People in this photo
+        <span class="people-status" id="peopleStatus"></span>
+      </label>
     </div>
 
     <ol class="progress" id="progress" hidden></ol>

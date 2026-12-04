@@ -35,6 +35,14 @@ a7 III specifics:
 
 Profile, lens corrections, Exposure/Contrast/Highlights/Shadows/Whites/Blacks, white balance (as a shift from As Shot), Vibrance/Saturation, Texture/Clarity/Dehaze, tone curve, **Color Mixer per color** (sky hue/saturation/brightness, natural greens and yellows, fur and rock tones, stray purple/magenta), **Color Grading** (style-based splits adapted to the scene's light), masks (Sky, Linear Gradient for dark foregrounds, Subject + Background for telephoto wildlife, Luminance Range for blue snow), Detail by ISO, and vignette/grain.
 
+**People:** a small face detector (Google MediaPipe BlazeFace, Apache-2.0) runs inside your browser and outlines the faces it finds. It only finds *where* faces are; it doesn't recognize anyone, and nothing is uploaded. With people in the photo, the engine:
+- judges exposure on faces and scene together, then lifts each face with its own **People** mask (Face Skin + Body Skin) relative to the sunlit scene
+- softens skin texture in the mask, and corrects reddish skin there, so red rock isn't affected
+- keeps global Clarity and red/orange changes small, raises sharpening Masking, and picks Adobe Portrait for close-ups
+- adds Eyes (Iris and Pupil) and Background masks for close portraits, and a soft brush for hat-shaded eyes
+
+The "People in this photo" checkbox lets you override it if a face was missed (very small, turned away) or should be ignored.
+
 What it can't do: it measures the image but doesn't recognize what's in it, so it won't suggest a crop or know an elk from a rock. Telephoto focal lengths (135mm+) are treated as likely wildlife. Use the Claude second opinion for that.
 
 ## Claude.ai mode (free, optional)
@@ -99,5 +107,7 @@ js/render.js     ordered sections → HTML and copy text
 js/xmp.js        crs: preset writer
 js/auto/features.js  per-band color, neutrals, sky/snow/haze/foreground measurements
 js/auto/engine.js    built-in rules → Lightroom settings with reasons
+js/auto/faces.js     local face detection + per-face brightness/skin color
+vendor/mediapipe/    MediaPipe Tasks Vision + BlazeFace full-range model (Apache-2.0)
 js/api.js        Claude call (streaming, structured output)
 ```
