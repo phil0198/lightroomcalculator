@@ -19,6 +19,8 @@ import { lightAt } from "./auto/sun.js";
 import { saveEntry, listEntries, deleteEntry, clearHistory } from "./db.js";
 import { renderLook } from "./preview.js";
 import { drawOverlays } from "./overlays.js";
+import { icon } from "./icons.js";
+import { SECTION_ICON } from "./render.js";
 
 const $ = (id) => document.getElementById(id);
 const el = Object.fromEntries([
@@ -29,9 +31,24 @@ const el = Object.fromEntries([
   "secondOpinion", "askClaudeBtn", "faceLayer", "peopleRow", "peopleChk", "peopleStatus", "seriesRow", "seriesChk", "seriesStatus",
   "filmstrip", "refineBox", "refineForm", "refineInput", "refineChips", "refineMsg", "chatRefine", "copyFollowupBtn", "chatRefineReply",
   "chatRefineApplyBtn", "historyBtn", "historyDialog", "historyList", "clearHistoryBtn",
-  "intro", "themeSelect", "stage", "afterCanvas", "maskLayer", "divider", "lblBefore", "lblAfter", "compareBtn", "masksBtn", "ambient", "openBtn", "histZone",
+  "intro", "themeSelect", "controls", "styleChips", "plan", "jump", "photoInfo", "toast", "heroOpen", "stage", "afterCanvas", "maskLayer", "divider", "lblBefore", "lblAfter", "compareBtn", "masksBtn", "ambient", "openBtn", "histZone",
 ].map((id) => [id, $(id)]));
 el.img = el.previewImg; el.intent = el.intentInput; el.error = el.errorBanner; el.out = el.recOutput; el.cost = el.costLabel;
+
+// Inline icons for static markup.
+for (const n of document.querySelectorAll("[data-icon]")) n.outerHTML = icon(n.dataset.icon, n.closest(".dz-orb") ? 26 : 18);
+
+const STYLE_HINT = { Natural: "True to the scene", Moody: "Darker, richer", "Bright & Airy": "Light and soft", Film: "Matte, graded", Editorial: "Crisp and punchy" };
+function renderStyleChips() {
+  el.styleChips.innerHTML = STYLES.map((s) => `<button type="button" role="radio" class="schip${s === el.styleSelect.value ? " on" : ""}" aria-checked="${s === el.styleSelect.value}" data-style="${s}" title="${STYLE_HINT[s] || ""}">${s}</button>`).join("");
+}
+el.styleChips.addEventListener("click", (e) => {
+  const b = e.target.closest(".schip");
+  if (!b) return;
+  el.styleSelect.value = b.dataset.style;
+  renderStyleChips();
+  el.styleSelect.dispatchEvent(new Event("change"));
+});
 
 const state = {
   photos: [],            // every loaded photo (see processFile)
@@ -54,8 +71,10 @@ function refreshPrefsUI() {
   const p = getPrefs();
   fillStyles(el.styleSelect, el.styleSelect.value || p.style);
   el.lrVersionBadge.textContent = `for ${LR_VERSIONS[p.lrVersion] || LR_VERSIONS.cloud}`;
-  if (!state.busy) el.analyzeBtn.textContent = { auto: "Analyze", chat: "Analyze with Claude.ai", api: "Analyze with Claude" }[p.engine] || "Analyze";
+  if (!state.busy) setAnalyzeLabel({ auto: "Analyze", chat: "Analyze with Claude.ai", api: "Analyze with Claude" }[p.engine] || "Analyze");
+  renderStyleChips();
 }
+function setAnalyzeLabel(t) { const l = el.analyzeBtn.querySelector(".lbl"); if (l) l.textContent = t; else el.analyzeBtn.textContent = t; }
 fillStyles(el.styleSelect, getPrefs().style);
 refreshPrefsUI();
 const buildEl = document.querySelector(".build");
@@ -130,6 +149,7 @@ el.fileInput.addEventListener("change", () => {
 el.dropzone.addEventListener("click", (e) => { if (!state.photos.length && e.target !== el.fileInput) el.fileInput.click(); });
 el.dropzone.addEventListener("keydown", (e) => { if (!state.photos.length && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); el.fileInput.click(); } });
 el.openBtn.addEventListener("click", () => { appendNext = false; el.fileInput.click(); });
+el.heroOpen.addEventListener("click", () => { appendNext = false; el.fileInput.click(); });
 ["dragenter", "dragover"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.add("drag"); }));
 ["dragleave", "drop"].forEach((t) => el.dropzone.addEventListener(t, (e) => { e.preventDefault(); el.dropzone.classList.remove("drag"); }));
 el.dropzone.addEventListener("drop", (e) => { const f = [...(e.dataTransfer?.files || [])]; if (f.length) handleFiles(f, { append: e.shiftKey }); });
@@ -344,6 +364,8 @@ function setActive(id) {
   el.dzEmpty.hidden = true;
   el.stage.hidden = false;
   el.intro.hidden = true;
+  el.controls.hidden = false;
+  renderPhotoInfo(p);
   el.dropzone.classList.add("has-image");
   el.ambient.style.backgroundImage = `url("${p.thumbUrl}")`;
   el.ambient.classList.add("photo");
@@ -452,7 +474,7 @@ async function runApi(p, followUps) {
   hideError();
   state.busy = true;
   el.analyzeBtn.disabled = true;
-  el.analyzeBtn.textContent = "Analyzing…";
+  setAnalyzeLabel("Analyzing…");
   const prefs = getPrefs();
   const style = followUps.length ? p.result.style : el.styleSelect.value;
   const intent = followUps.length ? p.result.intent : el.intent.value.trim();
@@ -496,7 +518,7 @@ async function runBuiltIn() {
   const group = matching(p) ? seriesMembers(p) : [p];
   const pending = group.filter((m) => m.faces === null && m.facesPromise);
   if (pending.length) {
-    el.analyzeBtn.textContent = "Looking for people…";
+    setAnalyzeLabel("Looking for people…");
     await Promise.race([Promise.all(pending.map((m) => m.facesPromise)), new Promise((r) => setTimeout(r, 15000))]);
     refreshPrefsUI();
   }
@@ -683,6 +705,8 @@ function renderResult() {
   const sections = buildSections(r.rec, ver);
   el.out.innerHTML = sectionsToHtml(r.rec, sections);
   animateSliders();
+  renderPlan(p, sections);
+  renderJump(sections);
   setupStageForResult(p);
   r.text = sectionsToText(r.rec, sections, headerFor(p));
   el.secondOpinion.hidden = r.source !== "Built-in";
@@ -745,9 +769,15 @@ el.seriesXmpBtn.addEventListener("click", () => {
   flash(el.seriesXmpBtn, "Downloaded ✓");
 });
 function flash(btn, text) {
-  const old = btn.textContent;
-  btn.textContent = text;
-  setTimeout(() => { btn.textContent = old; }, 1500);
+  showToast(text);
+}
+let toastTimer = null;
+function showToast(text) {
+  el.toast.innerHTML = `${icon("circle-check", 18)}<span>${escapeHtml(text.replace(/ ✓$/, ""))}</span>`;
+  el.toast.hidden = false;
+  el.toast.classList.remove("out");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.toast.classList.add("out"); setTimeout(() => { el.toast.hidden = true; }, 250); }, 1800);
 }
 
 // ---------- history ----------
@@ -861,6 +891,7 @@ function setupStageForResult(p) {
       el.afterCanvas.width = w; el.afterCanvas.height = h;
       el.afterCanvas.getContext("2d").putImageData(after, 0, 0);
       delete el.afterCanvas.dataset.empty;
+      renderMeters(p, imageStats(after.data));
       applyStage();
     } catch (e) { console.warn("Preview render failed", e); }
   }, 30);
@@ -923,3 +954,97 @@ function syncFocus() {
   el.out.querySelectorAll(".row.mask").forEach((x) => x.classList.toggle("focus", +x.dataset.mask === stage.pinned));
   applyStage();
 }
+
+
+// ---------- modern UI pieces: photo info, plan dashboard, jump bar ----------
+function renderPhotoInfo(p) {
+  const e = p.exif || {};
+  const bits = [e.focalLength && `${e.focalLength}mm`, e.fNumber && `f/${e.fNumber}`, e.exposureTime && formatShutter(e.exposureTime).replace(" s", "s"), e.iso && `ISO ${e.iso}`].filter(Boolean);
+  el.photoInfo.hidden = !bits.length;
+  el.photoInfo.innerHTML = bits.length ? `${icon("camera", 14)}<span>${bits.join(" · ")}</span>` : "";
+}
+
+function changeCounts(rec) {
+  let sliders = rec.light.length + rec.color.length + rec.presence.length;
+  for (const m of rec.colorMixer) sliders += [m.hue, m.saturation, m.luminance].filter(Boolean).length;
+  if (rec.toneCurve) sliders += rec.toneCurve.mode === "parametric" ? rec.toneCurve.parametric.length : 1;
+  if (rec.colorGrading) sliders += rec.colorGrading.wheels.length;
+  if (rec.detail.any) sliders += Object.keys(rec.detail.sharpening.changed).length + Object.keys(rec.detail.noise.changed).length + (rec.detail.useDenoise ? 1 : 0);
+  if (rec.effects) sliders += (rec.effects.vignette ? 1 : 0) + (rec.effects.grain ? 1 : 0);
+  return { sliders, masks: rec.masks.length };
+}
+
+function imageStats(data) {
+  let n = 0, sy = 0, sy2 = 0, ss = 0;
+  for (let i = 0; i < data.length; i += 16) {
+    const r = data[i] / 255, g = data[i + 1] / 255, b = data[i + 2] / 255;
+    const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    n++; sy += y; sy2 += y * y; ss += mx ? (mx - mn) / mx : 0;
+  }
+  const m = sy / n;
+  return { brightness: m, contrast: Math.sqrt(Math.max(0, sy2 / n - m * m)), color: ss / n };
+}
+function meterHtml(key, label, ic, before, after, scale) {
+  const pos = (v) => Math.max(2, Math.min(98, (v / scale) * 100));
+  const d = after === null ? null : after - before;
+  const delta = d === null ? "measuring…" : Math.abs(d / scale) < 0.015 ? "≈ unchanged overall" : `${d > 0 ? "+" : "−"}${Math.round(Math.abs(d / scale) * 100)}%`;
+  return `<div class="meter" data-k="${key}"><div class="m-top">${icon(ic, 14)}<span>${label}</span><b>${delta}</b></div>
+    <div class="m-bar"><i class="m-before" style="left:${pos(before)}%"></i>${after === null ? "" : `<i class="m-span" style="left:${Math.min(pos(before), pos(after))}%;width:${Math.abs(pos(after) - pos(before))}%"></i><i class="m-after" style="left:${pos(after)}%"></i>`}</div></div>`;
+}
+function renderMeters(p, after = null) {
+  const box = el.plan.querySelector(".meters");
+  if (!box) return;
+  const b = { brightness: p.hist.stats.meanLuminance / 255, contrast: p.hist.stats.stdDev / 255, color: p.features?.meanSat ?? 0 };
+  box.innerHTML = meterHtml("brightness", "Brightness", "sun", b.brightness, after?.brightness ?? null, 1)
+    + meterHtml("contrast", "Contrast", "contrast", b.contrast, after?.contrast ?? null, 0.35)
+    + meterHtml("color", "Color", "palette", b.color, after?.color ?? null, 0.8);
+}
+
+function renderPlan(p, sections) {
+  const r = p.result, rec = r.rec, e = p.exif || {};
+  const { sliders, masks } = changeCounts(rec);
+  const exp = rec.light.find((x) => x.slider === "Exposure")?.value || 0;
+  const sun = e.captureTime ? lightAt(e.captureTime) : null;
+  const t = e.captureTime;
+  const timeTxt = t ? `${((t.hour + 11) % 12) + 1}:${String(t.minute).padStart(2, "0")} ${t.hour < 12 ? "AM" : "PM"}` : "";
+  const src = r.source === "Built-in" ? "Built-in · free" : r.source === "Claude.ai" ? "Claude.ai · free" : "Claude API";
+  const cam = [[e.make, e.model].filter(Boolean).join(" "), e.lens].filter(Boolean).join(" · ");
+  const subject = (p.faces?.length && p.peopleOverride !== false) ? `${p.faces.length} ${p.faces.length === 1 ? "person" : "people"}` : p.animals?.length ? `${p.animals.length} ${p.animals[0].kind === "bird" ? "bird" : "animal"}${p.animals.length > 1 ? "s" : ""}` : "Landscape";
+  const tile = (ic, label, value, sub, cls = "") => `<div class="tile ${cls}"><div class="t-ic">${icon(ic, 16)}</div><div class="t-label">${label}</div><div class="t-value">${value}</div><div class="t-sub">${sub || "&nbsp;"}</div></div>`;
+  el.plan.innerHTML = `
+    <div class="plan-top">
+      <img class="plan-thumb" src="${p.thumbUrl}" alt="">
+      <div class="plan-title"><span class="eyebrow">${icon("sparkles", 13)} Your edit plan</span><h2>${escapeHtml(p.fileName)}</h2><div class="plan-sub">${escapeHtml(cam || "No camera data")}</div></div>
+      <span class="src-chip">${escapeHtml(src)}</span>
+    </div>
+    <div class="tiles">
+      ${tile("sliders-horizontal", "Changes", `${sliders}`, `sliders · ${masks} mask${masks === 1 ? "" : "s"}`, "c1")}
+      ${tile("sun", "Exposure", `${exp > 0 ? "+" : exp < 0 ? "−" : "±"}${Math.abs(exp).toFixed(2)}`, "EV, global", "c2")}
+      ${tile("clock", "Light", sun ? escapeHtml(sun.label.replace(/^./, (c) => c.toUpperCase())) : "—", timeTxt || "no capture time", "c3")}
+      ${tile(p.faces?.length ? "user-round" : p.animals?.length ? "paw-print" : "mountain-snow", "Subject", subject, escapeHtml(r.style), "c4")}
+    </div>
+    <div class="meters"></div>
+    <p class="plan-diag">${escapeHtml(rec.diagnosis)}</p>`;
+  renderMeters(p, null);
+}
+
+let jumpObserver = null;
+function renderJump(sections) {
+  el.jump.innerHTML = sections.map((s) => `<a href="#sec-${s.id}" data-sec="${s.id}">${icon(SECTION_ICON[s.id] || "sliders-horizontal", 14)}<span>${escapeHtml(s.title.replace(/ \(.*\)$/, ""))}</span></a>`).join("");
+  jumpObserver?.disconnect();
+  jumpObserver = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      el.jump.querySelectorAll("a").forEach((a) => a.classList.toggle("on", a.dataset.sec === en.target.dataset.sec));
+      el.jump.querySelector("a.on")?.scrollIntoView({ inline: "center", block: "nearest" });
+    }
+  }, { rootMargin: "-35% 0px -60% 0px" });
+  el.out.querySelectorAll(".panel-sec").forEach((d) => jumpObserver.observe(d));
+}
+el.jump.addEventListener("click", (e) => {
+  const a = e.target.closest("a");
+  if (!a) return;
+  e.preventDefault();
+  const d = document.getElementById(`sec-${a.dataset.sec}`);
+  if (d) { d.open = true; d.scrollIntoView({ behavior: "smooth", block: "start" }); }
+});

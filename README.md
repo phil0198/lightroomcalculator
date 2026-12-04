@@ -106,7 +106,7 @@ Choose the recommended **profile first**, then apply the preset, then do crop, m
 
 ## Development
 
-Plain static files with no build step: `index.html`, `css/`, `js/`, and the official Anthropic JS SDK copied into `vendor/` (Apache-2.0). To run locally:
+Plain static files with no build step: `index.html`, `css/`, `js/`, the official Anthropic JS SDK and MediaPipe in `vendor/` (Apache-2.0), Lucide icons (ISC, `vendor/lucide-LICENSE.txt`) and the Inter font in `fonts/` (SIL OFL). To run locally:
 
 ```bash
 python3 -m http.server 8000

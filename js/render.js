@@ -1,4 +1,10 @@
 // Turns a validated recommendation into ordered sections, then into HTML and plain text.
+import { icon } from "./icons.js";
+
+export const SECTION_ICON = {
+  profile: "aperture", optics: "focus", crop: "crop", light: "sun", color: "droplet", presence: "contrast", curve: "spline",
+  mixer: "palette", grading: "blend", masks: "layers", detail: "scan-eye", effects: "wand-sparkles", other: "message-square-text",
+};
 
 const LOC = {
   cloud: {
@@ -215,9 +221,9 @@ function curveSvg(points) {
 }
 
 export function sectionsToHtml(rec, sections) {
-  let html = `<section class="rec-block diagnosis" style="--i:0"><div class="diag-h">Quick diagnosis</div><p>${esc(rec.diagnosis)}</p></section>`;
+  let html = "";
   sections.forEach((s, i) => {
-    html += `<details class="rec-block panel-sec" open style="--i:${i + 1}" data-sec="${s.id}"><summary><span class="step">${i + 1}</span><span class="title">${esc(s.title)}</span>${s.location ? `<span class="loc">${esc(s.location)}</span>` : ""}<i class="chev" aria-hidden="true"></i></summary><ul>`;
+    html += `<details class="rec-block panel-sec" open style="--i:${i + 1}" data-sec="${s.id}" id="sec-${s.id}"><summary><span class="sec-ic s-${s.id}">${icon(SECTION_ICON[s.id] || "sliders-horizontal", 16)}</span><span class="title">${esc(s.title)}</span><span class="step">${i + 1}</span>${s.location ? `<span class="loc">${esc(s.location)}</span>` : ""}<i class="chev" aria-hidden="true"></i></summary><ul>`;
     for (const it of s.items) html += itemHtml(it);
     html += `</ul>${s.note ? `<p class="note">${esc(s.note)}</p>` : ""}</details>`;
   });
